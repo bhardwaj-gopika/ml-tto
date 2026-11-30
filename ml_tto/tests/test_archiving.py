@@ -60,11 +60,18 @@ def archiver(request):
             "QUAD:IN20:361": {"BACT": "QUAD:IN20:361:BACT"},
         },
     )
-    sys.modules.pop("ml_tto.archiving", None)
-    sys.modules.pop("ml_tto.archiving.archiver", None)
+    for name in ("ml_tto.archiving", "ml_tto.archiving.archiver", "ml_tto.archiving.snapshotter"):
+        sys.modules.pop(name, None)
     from ml_tto.archiving import archiver as mod
 
     yield mod
+
+
+@pytest.fixture
+def snapshotter_mod(archiver):
+    from ml_tto.archiving import snapshotter
+
+    return snapshotter
 
 
 def test_build_pv_list_dedup_and_extras(archiver):
@@ -388,3 +395,85 @@ def test_continuous_appends_n_samples(archiver, tmp_path):
             d = obs[pv]
             assert d.shape == (5,)
             assert np.all(np.diff(d[:]) == 1.0)
+
+
+def test_snapshotter_appends_each_call_to_one_file(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "run" / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"], extra_pvs=["X:Y:1:Z"]) as s:
+        b1 = s.take_snapshot(notes="emittance", metadata={"emittance_x": np.float32(1.5)})
+        b2 = s.take_snapshot(notes="fel_pulse_intensity", metadata={"n": np.int64(3)})
+        names = [b1.name.strip("/"), b2.name.strip("/")]
+        assert not s.closed
+    assert s.closed
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert ids == names
+        n1 = json.loads(f[ids[0]].attrs["run_information_notes"])
+        n2 = json.loads(f[ids[1]].attrs["run_information_notes"])
+        assert n1["notes"] == "emittance" and n1["metadata"] == {"emittance_x": 1.5}
+        assert n2["metadata"] == {"n": 3}
+        assert "X:Y:1:Z" in f[ids[0]]["observables"]
+
+
+def test_snapshotter_appends_to_existing_file(snapshotter_mod, archiver, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "existing.h5"
+    archiver.snapshot("GUNB", path=out)
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+        s.take_snapshot()
+
+    with h5py.File(out, "r") as f:
+        assert len(_ids(f)) == 2
+
+
+def test_snapshotter_warns_once_over_size_threshold(snapshotter_mod, tmp_path):
+    import warnings
+
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    with snapshotter_mod.Snapshotter(tmp_path / "a.h5", areas=["GUNB"], size_warning_bytes=1) as s:
+        with pytest.warns(snapshotter_mod.ArchiveSizeWarning, match="threshold"):
+            s.take_snapshot()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", snapshotter_mod.ArchiveSizeWarning)
+            s.take_snapshot()
+
+
+def test_snapshotter_no_warning_under_threshold(snapshotter_mod, tmp_path):
+    import warnings
+
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    with snapshotter_mod.Snapshotter(tmp_path / "a.h5", areas=["GUNB"]) as s:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", snapshotter_mod.ArchiveSizeWarning)
+            s.take_snapshot()
+
+
+def test_snapshotter_beamline_areas(snapshotter_mod, tmp_path):
+    S = snapshotter_mod.Snapshotter
+    with S(tmp_path / "a.h5", beamline="sc_diag0") as s:
+        assert s.areas == list(S.BEAMLINE_AREAS["sc_diag0"])
+    with S(tmp_path / "b.h5", beamline="sc_diag0", areas=["HTR"]) as s:
+        assert s.areas == ["HTR"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [({"beamline": "nope"}, "Unknown beamline"), ({}, "Provide a beamline")],
+)
+def test_snapshotter_rejects_bad_config(snapshotter_mod, tmp_path, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        snapshotter_mod.Snapshotter(tmp_path / "a.h5", **kwargs)
+    assert not (tmp_path / "a.h5").exists()
+
+
+def test_snapshotter_closed_raises(snapshotter_mod, tmp_path):
+    s = snapshotter_mod.Snapshotter(tmp_path / "a.h5", areas=["GUNB"])
+    s.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        s.take_snapshot()

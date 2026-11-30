@@ -126,6 +126,12 @@ def _new_batch_id(source: str) -> str:
     return hashlib.md5(f"{source}|{_isotime()}|{uuid.uuid4()}".encode()).hexdigest()
 
 
+def _json_default(o):
+    if isinstance(o, (np.generic, np.ndarray)):
+        return o.tolist()
+    return str(o)
+
+
 def _decode(s) -> str:
     return s.decode() if isinstance(s, bytes) else str(s)
 
@@ -190,7 +196,7 @@ def _write_batch_attrs(
         note_payload["requested_rate_hz"] = requested_rate_hz
     if duration_s is not None:
         note_payload["duration_s_requested"] = duration_s
-    batch.attrs["run_information_notes"] = json.dumps(note_payload)
+    batch.attrs["run_information_notes"] = json.dumps(note_payload, default=_json_default)
 
 
 def _create_pv_dataset(

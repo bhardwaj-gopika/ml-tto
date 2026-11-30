@@ -52,6 +52,29 @@ spec-conformant file. An existing `@Data_Standard_Version` that differs
 from `0.1.2` is rejected before any PVs are read. If a snapshot fails,
 the file is left as it was (no partial batch, `@IDs` unchanged).
 
+### Method-triggered snapshots (`Snapshotter`)
+
+For callers like Badger environments that want a snapshot per measurement
+rather than on a timer. A `Snapshotter` holds one open archive file (created
+or appended to) and appends one batch per `take_snapshot()` call.
+
+```python
+from ml_tto.archiving import Snapshotter
+
+snap = Snapshotter("/data/gb/run_archive.h5", beamline="cu_hxr")  # or areas=[...]
+snap.take_snapshot(notes="emittance", metadata={"emittance_x": 0.42})
+snap.take_snapshot(notes="fel_pulse_intensity")
+snap.close()                                     # or use as a context manager
+```
+
+- Per-beamline default areas live in `Snapshotter.BEAMLINE_AREAS`;
+  `areas=` overrides them.
+- The file is flushed after every snapshot.
+- Once the file passes 5 GB (`size_warning_bytes`), an
+  `ArchiveSizeWarning` is emitted (once per instance) and logged.
+  Snapshots keep going.
+- `metadata` may contain numpy scalars/arrays; they're converted for JSON.
+
 ## What gets archived
 
 For each area, PVs come from `slac_db.device.get_all_accessors(device)` —
