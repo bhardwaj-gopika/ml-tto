@@ -43,6 +43,10 @@ class Snapshotter:
         PVs archived in addition to the areas' accessors.
     size_warning_bytes
         Emit :class:`ArchiveSizeWarning` once the file exceeds this size.
+    model_pvs_only
+        Archive only the DES PVs ``slac_model`` needs for a LIVE model.
+    beampath
+        Beam path for klystron beamcodes; defaults to ``beamline.upper()``.
     """
 
     # slac-db area names; defaults mirror the areas each Badger resource tunes.
@@ -66,6 +70,8 @@ class Snapshotter:
         size_warning_bytes: int = DEFAULT_SIZE_WARNING_BYTES,
         caget_timeout: float = 10.0,
         include_inactive: bool = False,
+        model_pvs_only: bool = False,
+        beampath: str | None = None,
     ):
         if beamline is not None and beamline not in self.BEAMLINE_AREAS:
             raise ValueError(
@@ -81,6 +87,10 @@ class Snapshotter:
         self.size_warning_bytes = size_warning_bytes
         self.caget_timeout = caget_timeout
         self.include_inactive = include_inactive
+        self.model_pvs_only = model_pvs_only
+        if beampath is None and beamline is not None:
+            beampath = beamline.upper()
+        self.beampath = beampath
         self._size_warned = False
 
         self.path = Path(path)
@@ -120,6 +130,8 @@ class Snapshotter:
             metadata=metadata,
             caget_timeout=self.caget_timeout,
             include_inactive=self.include_inactive,
+            model_pvs_only=self.model_pvs_only,
+            beampath=self.beampath,
         )
         self._file.flush()
         self._check_size()

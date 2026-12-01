@@ -26,6 +26,24 @@ def _install_fake_slac_db(areas_to_devices, device_to_accessors):
     sys.modules["slac_db.device"] = device_mod
 
 
+def _install_fake_slac_model(device_to_model_pvs):
+    module = types.ModuleType("slac_model")
+    live_mod = types.ModuleType("slac_model.live")
+
+    def get_model_pvs(devices, beampath=None):
+        pvs = []
+        for d in devices:
+            if d not in device_to_model_pvs:
+                raise ValueError(f"Unsupported device {d!r}")
+            pvs.extend(device_to_model_pvs[d])
+        return pvs
+
+    live_mod.get_model_pvs = get_model_pvs
+    module.live = live_mod
+    sys.modules["slac_model"] = module
+    sys.modules["slac_model.live"] = live_mod
+
+
 def _install_fake_epics(caget_many_fn):
     module = types.ModuleType("epics")
     module.caget_many = caget_many_fn
@@ -37,7 +55,7 @@ def archiver(request):
     missing = object()
     originals = {
         name: sys.modules.get(name, missing)
-        for name in ("slac_db", "slac_db.device", "epics")
+        for name in ("slac_db", "slac_db.device", "slac_model", "slac_model.live", "epics")
     }
 
     def restore_modules():
@@ -88,6 +106,21 @@ def test_build_pv_list_dedup_and_extras(archiver):
     assert locs["QUAD:IN20:361:BACT"] == "HTR"
     assert locs["OTRS:IN20:571:XRMS"] == ""
     assert pvs[-1] == "OTRS:IN20:571:XRMS"
+
+
+def test_build_pv_list_model_pvs_only(archiver):
+    _install_fake_slac_model(
+        {"SOLN:IN20:121": ["SOLN:IN20:121:BDES"], "QUAD:IN20:361": ["QUAD:IN20:361:BDES"]}
+    )
+    pv_loc = archiver.build_pv_list(
+        ["GUNB", "HTR"], extra_pvs=["X:Y:1:Z"], model_pvs_only=True, beampath="CU_HXR"
+    )
+    # QUAD:IN20:121 is unsupported by the fake model and is skipped.
+    assert pv_loc == [
+        ("SOLN:IN20:121:BDES", "GUNB"),
+        ("QUAD:IN20:361:BDES", "HTR"),
+        ("X:Y:1:Z", ""),
+    ]
 
 
 def test_snapshot_writes_spec_conformant_h5(archiver, tmp_path):
@@ -470,6 +503,17 @@ def test_snapshotter_rejects_bad_config(snapshotter_mod, tmp_path, kwargs, match
     with pytest.raises(ValueError, match=match):
         snapshotter_mod.Snapshotter(tmp_path / "a.h5", **kwargs)
     assert not (tmp_path / "a.h5").exists()
+
+
+def test_snapshotter_model_pvs_only(snapshotter_mod, tmp_path):
+    _install_fake_slac_model({"SOLN:IN20:121": ["SOLN:IN20:121:BDES"]})
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    S = snapshotter_mod.Snapshotter
+    with S(tmp_path / "a.h5", beamline="cu_hxr", areas=["GUNB"], model_pvs_only=True) as s:
+        assert s.beampath == "CU_HXR"
+        batch = s.take_snapshot()
+        assert sorted(batch["observables"]) == ["SOLN:IN20:121:BDES", "Timestamp"]
 
 
 def test_snapshotter_closed_raises(snapshotter_mod, tmp_path):

@@ -51,22 +51,41 @@ def _as_area_list(areas: Union[str, Iterable[str]]) -> list[str]:
     return list(areas)
 
 
+def _model_pvs(device: str, beampath: str | None) -> list[str]:
+    """DES PVs ``slac_model`` uses for ``device``; ``[]`` if it isn't a model device."""
+    from slac_model.live import get_model_pvs
+
+    try:
+        return get_model_pvs([device], beampath=beampath)
+    except ValueError as e:
+        # Unsupported device type, or a cavity without a known beampath.
+        logger.debug("Skipping %s for model PVs: %s", device, e)
+        return []
+
+
 def _resolve_pvs(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str],
     include_inactive: bool,
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
 ) -> list[tuple[str, str]]:
     """Return a dedup list of ``(pv, location)`` pairs.
 
     First occurrence wins (preserves the area that introduced the PV).
-    Extras are appended last with ``location=""``.
+    Extras are appended last with ``location=""``. With ``model_pvs_only``,
+    area PVs are limited to the DES PVs from ``slac_model.live.get_model_pvs``.
     """
     import slac_db.device as _sdb
 
     seen: dict[str, str] = {}
     for area in _as_area_list(areas):
         for device in _sdb.get_devices(area=area, include_inactive=include_inactive):
-            for pv in _sdb.get_all_accessors(device).values():
+            if model_pvs_only:
+                device_pvs = _model_pvs(device, beampath)
+            else:
+                device_pvs = _sdb.get_all_accessors(device).values()
+            for pv in device_pvs:
                 if pv not in seen:
                     seen[pv] = area
     for pv in extra_pvs:
@@ -79,9 +98,11 @@ def build_pv_list(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str] = (),
     include_inactive: bool = False,
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
 ) -> list[tuple[str, str]]:
     """Public wrapper around :func:`_resolve_pvs`."""
-    return _resolve_pvs(areas, extra_pvs, include_inactive)
+    return _resolve_pvs(areas, extra_pvs, include_inactive, model_pvs_only, beampath)
 
 
 def _value_shape(v) -> tuple[int, ...]:
@@ -305,10 +326,12 @@ def _run(
     metadata: dict | None,
     caget_timeout: float,
     include_inactive: bool,
+    model_pvs_only: bool,
+    beampath: str | None,
 ) -> Union[Path, h5py.Group]:
     if container is not None:
         _check_root(container)
-    pv_loc = _resolve_pvs(areas, extra_pvs, include_inactive)
+    pv_loc = _resolve_pvs(areas, extra_pvs, include_inactive, model_pvs_only, beampath)
     if not pv_loc:
         raise ValueError("No PVs resolved for the requested areas / extras.")
     pvs = [p for p, _ in pv_loc]
@@ -501,6 +524,8 @@ def snapshot(
     metadata: dict | None = None,
     caget_timeout: float = 10.0,
     include_inactive: bool = False,
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
 ) -> Union[Path, h5py.Group]:
     """Read every PV once and write a single-sample Cropp-spec batch.
 
@@ -512,6 +537,11 @@ def snapshot(
       the spec root: its ``@IDs`` is extended and ``@Data_Standard_Version``
       is set if absent (a different existing version raises). If the
       snapshot fails, ``group`` is left unchanged.
+
+    With ``model_pvs_only``, only the DES PVs ``slac_model`` needs to build a
+    LIVE model are read from each area (``extra_pvs`` are still added).
+    ``beampath`` (``"CU_HXR"``/``"CU_SXR"``) resolves klystron beamcodes;
+    without it, cavity devices are skipped.
     """
     if (path is None) == (group is None):
         raise ValueError("Provide exactly one of path or group.")
@@ -528,6 +558,8 @@ def snapshot(
         metadata=metadata,
         caget_timeout=caget_timeout,
         include_inactive=include_inactive,
+        model_pvs_only=model_pvs_only,
+        beampath=beampath,
     )
 
 
@@ -544,6 +576,8 @@ def continuous(
     metadata: dict | None = None,
     caget_timeout: float = 5.0,
     include_inactive: bool = False,
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
 ) -> Path:
     """Sample at ``rate_hz`` and accumulate into one Cropp-spec HDF5 file.
 
@@ -552,6 +586,7 @@ def continuous(
     recorded in ``run_information_notes.achieved_rate_hz``.
 
     Exactly one of ``n_samples`` or ``duration_s`` must be provided.
+    ``model_pvs_only`` / ``beampath`` behave as in :func:`snapshot`.
     """
     if (n_samples is None) == (duration_s is None):
         raise ValueError("Provide exactly one of n_samples or duration_s.")
@@ -581,4 +616,6 @@ def continuous(
         metadata=metadata,
         caget_timeout=caget_timeout,
         include_inactive=include_inactive,
+        model_pvs_only=model_pvs_only,
+        beampath=beampath,
     )

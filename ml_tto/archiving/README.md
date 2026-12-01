@@ -74,6 +74,8 @@ snap.close()                                     # or use as a context manager
   `ArchiveSizeWarning` is emitted (once per instance) and logged.
   Snapshots keep going.
 - `metadata` may contain numpy scalars/arrays; they're converted for JSON.
+- `model_pvs_only=True` limits area PVs to what a LIVE model needs (see below);
+  `beampath` defaults to `beamline.upper()`.
 
 ## What gets archived
 
@@ -81,6 +83,14 @@ For each area, PVs come from `slac_db.device.get_all_accessors(device)` —
 the curated accessor→PV mapping, not the full address book. Extras are
 appended verbatim with `location=""`. Dedup is applied across overlapping
 areas; first area to introduce a PV wins the `@location` tag.
+
+With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
+`Snapshotter`), each device is instead resolved with
+[`slac_model.live.get_model_pvs`](https://github.com/slaclab/slac-model/blob/main/slac_model/live.py):
+`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities. Devices
+`get_model_pvs` doesn't support (BPMs, screens, ...) are skipped. Cavities
+need `beampath="CU_HXR"` or `"CU_SXR"` for the beamcode; otherwise they're
+skipped too. Requires `pip install ml_tto[model]`.
 
 ## File layout (Cropp SPEC v0.1.2)
 
