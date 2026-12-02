@@ -67,7 +67,8 @@ snap.take_snapshot(notes="fel_pulse_intensity")
 snap.close()                                     # or use as a context manager
 ```
 
-- Per-beamline default areas live in `Snapshotter.BEAMLINE_AREAS`;
+- `beamline` is any slac-db beampath; its areas come from
+  `slac_db.device.get_areas` (the full beampath, through the dumps).
   `areas=` overrides them.
 - The file is flushed after every snapshot.
 - Once the file passes 5 GB (`size_warning_bytes`), an
@@ -87,10 +88,9 @@ areas; first area to introduce a PV wins the `@location` tag.
 With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
 `Snapshotter`), each device is instead resolved with
 [`slac_model.live.get_model_pvs`](https://github.com/slaclab/slac-model/blob/main/slac_model/live.py):
-`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities. Devices
-`get_model_pvs` doesn't support (BPMs, screens, ...) are skipped. Cavities
-need `beampath="CU_HXR"` or `"CU_SXR"` for the beamcode; otherwise they're
-skipped too. Requires `pip install ml_tto[model]`.
+`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities. Errors
+from `get_model_pvs` (unsupported devices, cavities without
+`beampath="CU_HXR"`/`"CU_SXR"`) propagate. Requires `pip install ml_tto[model]`.
 
 ## File layout (Cropp SPEC v0.1.2)
 

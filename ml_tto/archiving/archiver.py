@@ -51,18 +51,6 @@ def _as_area_list(areas: Union[str, Iterable[str]]) -> list[str]:
     return list(areas)
 
 
-def _model_pvs(device: str, beampath: str | None) -> list[str]:
-    """DES PVs ``slac_model`` uses for ``device``; ``[]`` if it isn't a model device."""
-    from slac_model.live import get_model_pvs
-
-    try:
-        return get_model_pvs([device], beampath=beampath)
-    except ValueError as e:
-        # Unsupported device type, or a cavity without a known beampath.
-        logger.debug("Skipping %s for model PVs: %s", device, e)
-        return []
-
-
 def _resolve_pvs(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str],
@@ -78,11 +66,14 @@ def _resolve_pvs(
     """
     import slac_db.device as _sdb
 
+    if model_pvs_only:
+        from slac_model.live import get_model_pvs
+
     seen: dict[str, str] = {}
     for area in _as_area_list(areas):
         for device in _sdb.get_devices(area=area, include_inactive=include_inactive):
             if model_pvs_only:
-                device_pvs = _model_pvs(device, beampath)
+                device_pvs = get_model_pvs([device], beampath=beampath)
             else:
                 device_pvs = _sdb.get_all_accessors(device).values()
             for pv in device_pvs:

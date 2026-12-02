@@ -12,7 +12,7 @@ import logging
 import os
 import warnings
 from pathlib import Path
-from typing import ClassVar, Iterable
+from typing import Iterable
 
 import h5py
 
@@ -35,10 +35,11 @@ class Snapshotter:
     path
         Archive file. Created if missing, appended to if it exists.
     beamline
-        Key into :attr:`BEAMLINE_AREAS` (e.g. ``"cu_hxr"``). Ignored for area
-        selection if ``areas`` is given.
+        slac-db beampath (e.g. ``"cu_hxr"``, case-insensitive); its areas come
+        from ``slac_db.device.get_areas``. Ignored for area selection if
+        ``areas`` is given.
     areas
-        slac-db areas to archive; overrides the beamline default.
+        slac-db areas to archive; overrides the beamline's areas.
     extra_pvs
         PVs archived in addition to the areas' accessors.
     size_warning_bytes
@@ -48,16 +49,6 @@ class Snapshotter:
     beampath
         Beam path for klystron beamcodes; defaults to ``beamline.upper()``.
     """
-
-    # slac-db area names; defaults mirror the areas each Badger resource tunes.
-    BEAMLINE_AREAS: ClassVar[dict[str, tuple[str, ...]]] = {
-        "cu_hxr": ("GUN", "L0", "DL1", "L1", "BC1", "L2", "BC2", "L3", "LTUH"),
-        "cu_sxr": ("GUN", "L0", "DL1", "L1", "BC1", "L2", "BC2", "L3", "LTUS"),
-        "sc_hxr": ("GUNB", "HTR", "COL0", "BC1B", "COL1", "BC2B", "EMIT2", "DOG", "LTUH"),
-        "sc_sxr": ("GUNB", "HTR", "COL0", "BC1B", "COL1", "BC2B", "EMIT2", "DOG", "LTUS"),
-        "sc_bsyd": ("GUNB", "HTR", "COL0", "BC1B", "COL1", "BC2B", "EMIT2", "SLTD"),
-        "sc_diag0": ("GUNB", "L0B", "HTR", "DIAG0"),
-    }
 
     def __init__(
         self,
@@ -73,12 +64,17 @@ class Snapshotter:
         model_pvs_only: bool = False,
         beampath: str | None = None,
     ):
-        if beamline is not None and beamline not in self.BEAMLINE_AREAS:
-            raise ValueError(
-                f"Unknown beamline {beamline!r}; expected one of {sorted(self.BEAMLINE_AREAS)}."
-            )
         self.beamline = beamline
-        self._areas = list(areas) if areas is not None else None
+        if areas is not None:
+            self.areas = list(areas)
+        elif beamline is not None:
+            import slac_db.device as _sdb
+
+            self.areas = _sdb.get_areas(beamline.upper())
+            if not self.areas:
+                raise ValueError(f"Unknown beamline {beamline!r}; no areas in slac-db.")
+        else:
+            self.areas = []
         self.extra_pvs = list(extra_pvs)
         if not self.areas and not self.extra_pvs:
             raise ValueError("Provide a beamline, areas, or extra_pvs to archive.")
@@ -96,14 +92,6 @@ class Snapshotter:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._file = h5py.File(self.path, "a")
-
-    @property
-    def areas(self) -> list[str]:
-        if self._areas is not None:
-            return self._areas
-        if self.beamline is not None:
-            return list(self.BEAMLINE_AREAS[self.beamline])
-        return []
 
     @property
     def file(self) -> h5py.File:

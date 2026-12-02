@@ -9,9 +9,12 @@ import numpy as np
 import pytest
 
 
-def _install_fake_slac_db(areas_to_devices, device_to_accessors):
+def _install_fake_slac_db(areas_to_devices, device_to_accessors, beampath_to_areas=None):
     module = types.ModuleType("slac_db")
     device_mod = types.ModuleType("slac_db.device")
+
+    def get_areas(beampath=None):
+        return sorted((beampath_to_areas or {}).get(beampath, []))
 
     def get_devices(area=None, include_inactive=False):
         return list(areas_to_devices.get(area, []))
@@ -19,6 +22,7 @@ def _install_fake_slac_db(areas_to_devices, device_to_accessors):
     def get_all_accessors(device):
         return dict(device_to_accessors.get(device, {}))
 
+    device_mod.get_areas = get_areas
     device_mod.get_devices = get_devices
     device_mod.get_all_accessors = get_all_accessors
     module.device = device_mod
@@ -77,6 +81,7 @@ def archiver(request):
             "QUAD:IN20:121": {"BACT": "QUAD:IN20:121:BACT", "BCTRL": "QUAD:IN20:121:BCTRL"},
             "QUAD:IN20:361": {"BACT": "QUAD:IN20:361:BACT"},
         },
+        beampath_to_areas={"SC_DIAG0": ["GUNB", "L0B", "HTR", "DIAG0"]},
     )
     for name in ("ml_tto.archiving", "ml_tto.archiving.archiver", "ml_tto.archiving.snapshotter"):
         sys.modules.pop(name, None)
@@ -110,17 +115,27 @@ def test_build_pv_list_dedup_and_extras(archiver):
 
 def test_build_pv_list_model_pvs_only(archiver):
     _install_fake_slac_model(
-        {"SOLN:IN20:121": ["SOLN:IN20:121:BDES"], "QUAD:IN20:361": ["QUAD:IN20:361:BDES"]}
+        {
+            "SOLN:IN20:121": ["SOLN:IN20:121:BDES"],
+            "QUAD:IN20:121": ["QUAD:IN20:121:BDES"],
+            "QUAD:IN20:361": ["QUAD:IN20:361:BDES"],
+        }
     )
     pv_loc = archiver.build_pv_list(
         ["GUNB", "HTR"], extra_pvs=["X:Y:1:Z"], model_pvs_only=True, beampath="CU_HXR"
     )
-    # QUAD:IN20:121 is unsupported by the fake model and is skipped.
     assert pv_loc == [
         ("SOLN:IN20:121:BDES", "GUNB"),
+        ("QUAD:IN20:121:BDES", "GUNB"),
         ("QUAD:IN20:361:BDES", "HTR"),
         ("X:Y:1:Z", ""),
     ]
+
+
+def test_build_pv_list_model_pvs_only_propagates_errors(archiver):
+    _install_fake_slac_model({"SOLN:IN20:121": ["SOLN:IN20:121:BDES"]})
+    with pytest.raises(ValueError, match="Unsupported device 'QUAD:IN20:121'"):
+        archiver.build_pv_list(["GUNB"], model_pvs_only=True)
 
 
 def test_snapshot_writes_spec_conformant_h5(archiver, tmp_path):
@@ -490,7 +505,7 @@ def test_snapshotter_no_warning_under_threshold(snapshotter_mod, tmp_path):
 def test_snapshotter_beamline_areas(snapshotter_mod, tmp_path):
     S = snapshotter_mod.Snapshotter
     with S(tmp_path / "a.h5", beamline="sc_diag0") as s:
-        assert s.areas == list(S.BEAMLINE_AREAS["sc_diag0"])
+        assert s.areas == ["DIAG0", "GUNB", "HTR", "L0B"]
     with S(tmp_path / "b.h5", beamline="sc_diag0", areas=["HTR"]) as s:
         assert s.areas == ["HTR"]
 
@@ -506,14 +521,20 @@ def test_snapshotter_rejects_bad_config(snapshotter_mod, tmp_path, kwargs, match
 
 
 def test_snapshotter_model_pvs_only(snapshotter_mod, tmp_path):
-    _install_fake_slac_model({"SOLN:IN20:121": ["SOLN:IN20:121:BDES"]})
+    _install_fake_slac_model(
+        {"SOLN:IN20:121": ["SOLN:IN20:121:BDES"], "QUAD:IN20:121": ["QUAD:IN20:121:BDES"]}
+    )
     _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
 
     S = snapshotter_mod.Snapshotter
     with S(tmp_path / "a.h5", beamline="cu_hxr", areas=["GUNB"], model_pvs_only=True) as s:
         assert s.beampath == "CU_HXR"
         batch = s.take_snapshot()
-        assert sorted(batch["observables"]) == ["SOLN:IN20:121:BDES", "Timestamp"]
+        assert sorted(batch["observables"]) == [
+            "QUAD:IN20:121:BDES",
+            "SOLN:IN20:121:BDES",
+            "Timestamp",
+        ]
 
 
 def test_snapshotter_closed_raises(snapshotter_mod, tmp_path):
