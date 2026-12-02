@@ -16,7 +16,7 @@ from typing import Iterable
 
 import h5py
 
-from ml_tto.archiving.archiver import snapshot
+from ml_tto.archiving.archiver import _append_row_notes, _append_snapshot, snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,11 @@ class Snapshotter:
         Archive only the DES PVs ``slac_model`` needs for a LIVE model.
     beampath
         Beam path for klystron beamcodes; defaults to ``beamline.upper()``.
+    single_batch
+        Append every snapshot as a row of one batch instead of creating a
+        batch per call. The first snapshot fixes the PV list; later failed
+        reads are NaN/``""`` filled. Per-call ``notes``/``metadata`` go to
+        ``run_information_notes["snapshots"]``, one entry per row.
     """
 
     def __init__(
@@ -63,6 +68,7 @@ class Snapshotter:
         include_inactive: bool = False,
         model_pvs_only: bool = False,
         beampath: str | None = None,
+        single_batch: bool = False,
     ):
         self.beamline = beamline
         if areas is not None:
@@ -87,6 +93,8 @@ class Snapshotter:
         if beampath is None and beamline is not None:
             beampath = beamline.upper()
         self.beampath = beampath
+        self.single_batch = single_batch
+        self._batch: h5py.Group | None = None
         self._size_warned = False
 
         self.path = Path(path)
@@ -106,21 +114,30 @@ class Snapshotter:
         return os.path.getsize(self.path)
 
     def take_snapshot(self, notes: str = "", metadata: dict | None = None) -> h5py.Group:
-        """Read all configured PVs once and append them as a new batch."""
+        """Read all configured PVs once and append them as a new batch (or row)."""
         if self.closed:
             raise RuntimeError(f"Snapshotter for {self.path} is closed.")
-        batch = snapshot(
-            self.areas,
-            self.extra_pvs,
-            group=self._file,
-            run_source=self.run_source,
-            notes=notes,
-            metadata=metadata,
-            caget_timeout=self.caget_timeout,
-            include_inactive=self.include_inactive,
-            model_pvs_only=self.model_pvs_only,
-            beampath=self.beampath,
-        )
+        if self._batch is not None:
+            _append_snapshot(
+                self._batch, notes=notes, metadata=metadata, caget_timeout=self.caget_timeout
+            )
+            batch = self._batch
+        else:
+            batch = snapshot(
+                self.areas,
+                self.extra_pvs,
+                group=self._file,
+                run_source=self.run_source,
+                notes="" if self.single_batch else notes,
+                metadata=None if self.single_batch else metadata,
+                caget_timeout=self.caget_timeout,
+                include_inactive=self.include_inactive,
+                model_pvs_only=self.model_pvs_only,
+                beampath=self.beampath,
+            )
+            if self.single_batch:
+                _append_row_notes(batch, notes, metadata)
+                self._batch = batch
         self._file.flush()
         self._check_size()
         return batch

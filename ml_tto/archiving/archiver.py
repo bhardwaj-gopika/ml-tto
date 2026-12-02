@@ -504,6 +504,35 @@ def _truncate_to_written(
         )
 
 
+def _append_row_notes(batch: h5py.Group, notes: str, metadata: dict | None) -> None:
+    """Record per-row ``notes``/``metadata`` under ``run_information_notes.snapshots``."""
+    payload = json.loads(batch.attrs["run_information_notes"])
+    row = {"notes": notes}
+    if metadata:
+        row["metadata"] = metadata
+    payload.setdefault("snapshots", []).append(row)
+    batch.attrs["run_information_notes"] = json.dumps(payload, default=_json_default)
+
+
+def _append_snapshot(
+    batch: h5py.Group, *, notes: str, metadata: dict | None, caget_timeout: float
+) -> None:
+    """Read ``batch``'s PVs once more and append them as a new row.
+
+    The PV list is the batch's existing observables; failed reads are
+    NaN/``""`` filled as in :func:`continuous`.
+    """
+    obs = batch["observables"]
+    ts_dset = obs["Timestamp"]
+    datasets = {name: d for name, d in obs.items() if name != "Timestamp"}
+    pvs = list(datasets)
+    values = _subsequent_read(pvs, caget_timeout)
+    i = ts_dset.shape[0]
+    _write_sample(datasets, ts_dset, i, pvs, values, _isotime())
+    batch.attrs["batch_dims"] = np.array([i + 1], dtype=np.int64)
+    _append_row_notes(batch, notes, metadata)
+
+
 def snapshot(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str] = (),

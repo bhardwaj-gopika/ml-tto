@@ -466,6 +466,39 @@ def test_snapshotter_appends_each_call_to_one_file(snapshotter_mod, tmp_path):
         assert "X:Y:1:Z" in f[ids[0]]["observables"]
 
 
+def test_snapshotter_single_batch_appends_rows(snapshotter_mod, tmp_path):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(pvs)
+        # Second read: BCTRL drops out.
+        return [None if len(calls) > 1 and pv.endswith("BCTRL") else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"], single_batch=True) as s:
+        b1 = s.take_snapshot(notes="emittance", metadata={"emittance_x": np.float32(1.5)})
+        b2 = s.take_snapshot(notes="fel_pulse_intensity")
+        assert b1.name == b2.name
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert len(ids) == 1
+        batch = f[ids[0]]
+        assert list(batch.attrs["batch_dims"]) == [2]
+        obs = batch["observables"]
+        assert obs["Timestamp"].shape == (2,)
+        bactl = obs["SOLN:IN20:121:BACT"][:]
+        assert bactl.shape == (2,) and bactl[0] == 1.0
+        assert np.isnan(obs["SOLN:IN20:121:BCTRL"][1])
+        notes = json.loads(batch.attrs["run_information_notes"])
+        assert notes["snapshots"] == [
+            {"notes": "emittance", "metadata": {"emittance_x": 1.5}},
+            {"notes": "fel_pulse_intensity"},
+        ]
+
+
 def test_snapshotter_appends_to_existing_file(snapshotter_mod, archiver, tmp_path):
     _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
 

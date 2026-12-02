@@ -77,6 +77,11 @@ snap.close()                                     # or use as a context manager
 - `metadata` may contain numpy scalars/arrays; they're converted for JSON.
 - `model_pvs_only=True` limits area PVs to what a LIVE model needs (see below);
   `beampath` defaults to `beamline.upper()`.
+- `single_batch=True` appends each snapshot as a row of one batch (shape
+  `(N, ...)`, like `continuous`) instead of one batch per call. The first
+  snapshot fixes the PV list; later failed reads are NaN/`""` filled.
+  Per-call `notes`/`metadata` are stored in order under
+  `run_information_notes["snapshots"]`.
 
 ## What gets archived
 
