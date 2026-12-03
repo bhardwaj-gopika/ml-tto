@@ -449,7 +449,8 @@ def test_snapshotter_appends_each_call_to_one_file(snapshotter_mod, tmp_path):
     _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
 
     out = tmp_path / "run" / "archive.h5"
-    with snapshotter_mod.Snapshotter(out, areas=["GUNB"], extra_pvs=["X:Y:1:Z"]) as s:
+    S = snapshotter_mod.Snapshotter
+    with S(out, areas=["GUNB"], extra_pvs=["X:Y:1:Z"], single_batch=False) as s:
         b1 = s.take_snapshot(notes="emittance", metadata={"emittance_x": np.float32(1.5)})
         b2 = s.take_snapshot(notes="fel_pulse_intensity", metadata={"n": np.int64(3)})
         names = [b1.name.strip("/"), b2.name.strip("/")]
@@ -497,6 +498,68 @@ def test_snapshotter_single_batch_appends_rows(snapshotter_mod, tmp_path):
             {"notes": "emittance", "metadata": {"emittance_x": 1.5}},
             {"notes": "fel_pulse_intensity"},
         ]
+
+
+def test_snapshotter_single_batch_is_default(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+        s.take_snapshot()
+        s.take_snapshot()
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert len(ids) == 1
+        assert list(f[ids[0]].attrs["batch_dims"]) == [2]
+
+
+def test_snapshotter_new_batch_when_pv_connects(snapshotter_mod, tmp_path):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(pvs)
+        # X:Y:1:Z is down for the first two reads, then connects.
+        return [None if pv == "X:Y:1:Z" and len(calls) <= 2 else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"], extra_pvs=["X:Y:1:Z"]) as s:
+        b1 = s.take_snapshot(notes="a")
+        assert s.take_snapshot(notes="b").name == b1.name
+        b2 = s.take_snapshot(notes="c")
+        assert b2.name != b1.name
+        assert s.take_snapshot(notes="d").name == b2.name
+        assert all("X:Y:1:Z" in pvs for pvs in calls)
+
+    with h5py.File(out, "r") as f:
+        id1, id2 = _ids(f)
+        first, second = f[id1], f[id2]
+        assert list(first.attrs["batch_dims"]) == [2]
+        assert list(second.attrs["batch_dims"]) == [2]
+        assert "X:Y:1:Z" not in first["observables"]
+        assert list(second["observables"]["X:Y:1:Z"][:]) == [1.0, 1.0]
+        n1 = json.loads(first.attrs["run_information_notes"])
+        n2 = json.loads(second.attrs["run_information_notes"])
+        assert n1["missing_pvs"] == ["X:Y:1:Z"]
+        assert "missing_pvs" not in n2
+        assert n2["previous_batch"] == id1
+        assert [r["notes"] for r in n1["snapshots"]] == ["a", "b"]
+        assert [r["notes"] for r in n2["snapshots"]] == ["c", "d"]
+
+
+def test_snapshotter_single_batch_all_missing_leaves_file_unchanged(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [None] * len(pvs))
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+        with pytest.raises(RuntimeError, match="All PVs returned None"):
+            s.take_snapshot()
+
+    with h5py.File(out, "r") as f:
+        assert len(f.keys()) == 0
+        assert "IDs" not in f.attrs
 
 
 def test_snapshotter_appends_to_existing_file(snapshotter_mod, archiver, tmp_path):

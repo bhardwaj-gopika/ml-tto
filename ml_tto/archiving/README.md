@@ -56,7 +56,8 @@ the file is left as it was (no partial batch, `@IDs` unchanged).
 
 For callers like Badger environments that want a snapshot per measurement
 rather than on a timer. A `Snapshotter` holds one open archive file (created
-or appended to) and appends one batch per `take_snapshot()` call.
+or appended to) and, by default, appends each `take_snapshot()` call as a
+row of one batch.
 
 ```python
 from ml_tto.archiving import Snapshotter
@@ -77,11 +78,15 @@ snap.close()                                     # or use as a context manager
 - `metadata` may contain numpy scalars/arrays; they're converted for JSON.
 - `model_pvs_only=True` limits area PVs to what a LIVE model needs (see below);
   `beampath` defaults to `beamline.upper()`.
-- `single_batch=True` appends each snapshot as a row of one batch (shape
-  `(N, ...)`, like `continuous`) instead of one batch per call. The first
-  snapshot fixes the PV list; later failed reads are NaN/`""` filled.
-  Per-call `notes`/`metadata` are stored in order under
+- `single_batch=True` (default) appends each snapshot as a row of one batch
+  (shape `(N, ...)`, like `continuous`); `single_batch=False` makes one
+  batch per call. Per-call `notes`/`metadata` are stored in order under
   `run_information_notes["snapshots"]`.
+- In single-batch mode every configured PV is read on each call. A PV
+  that drops out is NaN/`""` filled in the current batch. A PV that
+  connects without a dataset in the current batch (e.g. it was in
+  `missing_pvs`) starts a new batch, whose notes record `previous_batch`.
+  A PV that stays dead costs up to `caget_timeout` on every snapshot.
 
 ## What gets archived
 

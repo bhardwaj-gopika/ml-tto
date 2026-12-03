@@ -2,12 +2,13 @@
 
 Intended for Badger environments: create one :class:`Snapshotter` per run and
 call :meth:`Snapshotter.take_snapshot` from ``get_observables`` whenever a
-measurement (FEL pulse intensity, automatic emittance, ...) completes. Every
-call appends one Cropp-spec batch to the same file.
+measurement (FEL pulse intensity, automatic emittance, ...) completes. By
+default every call appends a row to one Cropp-spec batch in the same file.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import warnings
@@ -16,7 +17,16 @@ from typing import Iterable
 
 import h5py
 
-from ml_tto.archiving.archiver import _append_row_notes, _append_snapshot, snapshot
+from ml_tto.archiving.archiver import (
+    _append_row,
+    _append_row_notes,
+    _batch_pvs,
+    _check_root,
+    _initial_read,
+    _new_snapshot_batch,
+    _resolve_pvs,
+    snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +59,12 @@ class Snapshotter:
     beampath
         Beam path for klystron beamcodes; defaults to ``beamline.upper()``.
     single_batch
-        Append every snapshot as a row of one batch instead of creating a
-        batch per call. The first snapshot fixes the PV list; later failed
-        reads are NaN/``""`` filled. Per-call ``notes``/``metadata`` go to
-        ``run_information_notes["snapshots"]``, one entry per row.
+        Append every snapshot as a row of one batch (default) instead of
+        creating a batch per call. Per-call ``notes``/``metadata`` go to
+        ``run_information_notes["snapshots"]``, one entry per row. All
+        configured PVs are read on every call: failed reads are NaN/``""``
+        filled, and a PV that connects without a dataset in the current
+        batch starts a new batch, whose notes record ``previous_batch``.
     """
 
     def __init__(
@@ -68,7 +80,7 @@ class Snapshotter:
         include_inactive: bool = False,
         model_pvs_only: bool = False,
         beampath: str | None = None,
-        single_batch: bool = False,
+        single_batch: bool = True,
     ):
         self.beamline = beamline
         if areas is not None:
@@ -95,6 +107,7 @@ class Snapshotter:
         self.beampath = beampath
         self.single_batch = single_batch
         self._batch: h5py.Group | None = None
+        self._pv_loc: list[tuple[str, str]] | None = None
         self._size_warned = False
 
         self.path = Path(path)
@@ -117,29 +130,69 @@ class Snapshotter:
         """Read all configured PVs once and append them as a new batch (or row)."""
         if self.closed:
             raise RuntimeError(f"Snapshotter for {self.path} is closed.")
-        if self._batch is not None:
-            _append_snapshot(
-                self._batch, notes=notes, metadata=metadata, caget_timeout=self.caget_timeout
-            )
-            batch = self._batch
+        if self.single_batch:
+            batch = self._take_row(notes, metadata)
         else:
             batch = snapshot(
                 self.areas,
                 self.extra_pvs,
                 group=self._file,
                 run_source=self.run_source,
-                notes="" if self.single_batch else notes,
-                metadata=None if self.single_batch else metadata,
+                notes=notes,
+                metadata=metadata,
                 caget_timeout=self.caget_timeout,
                 include_inactive=self.include_inactive,
                 model_pvs_only=self.model_pvs_only,
                 beampath=self.beampath,
             )
-            if self.single_batch:
-                _append_row_notes(batch, notes, metadata)
-                self._batch = batch
         self._file.flush()
         self._check_size()
+        return batch
+
+    def _take_row(self, notes: str, metadata: dict | None) -> h5py.Group:
+        """Append a row to the current batch, or start one if the PV set grew."""
+        if self._pv_loc is None:
+            _check_root(self._file)
+            pv_loc = _resolve_pvs(
+                self.areas,
+                self.extra_pvs,
+                self.include_inactive,
+                self.model_pvs_only,
+                self.beampath,
+            )
+            if not pv_loc:
+                raise ValueError("No PVs resolved for the requested areas / extras.")
+            self._pv_loc = pv_loc
+
+        pvs = [pv for pv, _ in self._pv_loc]
+        values = _initial_read(pvs, self.caget_timeout)
+
+        previous = self._batch
+        if previous is not None:
+            connected = {pv for pv, v in zip(pvs, values) if v is not None}
+            new_pvs = sorted(connected - _batch_pvs(previous))
+            if not new_pvs:
+                _append_row(previous, pvs, values, notes=notes, metadata=metadata)
+                return previous
+            logger.warning(
+                "PVs %s have no dataset in batch %s; starting a new batch",
+                new_pvs,
+                previous.attrs["ID"],
+            )
+
+        batch = _new_snapshot_batch(
+            self._file,
+            self._pv_loc,
+            values,
+            run_source=self.run_source,
+            caget_timeout=self.caget_timeout,
+        )
+        if previous is not None:
+            payload = json.loads(batch.attrs["run_information_notes"])
+            payload["previous_batch"] = previous.attrs["ID"]
+            batch.attrs["run_information_notes"] = json.dumps(payload)
+        _append_row_notes(batch, notes, metadata)
+        self._batch = batch
         return batch
 
     def _check_size(self) -> None:

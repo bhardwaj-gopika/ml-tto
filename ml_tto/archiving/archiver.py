@@ -303,6 +303,18 @@ def _subsequent_read(pvs: list[str], timeout: float) -> list:
     return caget_many(pvs, timeout=timeout)
 
 
+def _split_first_read(pv_loc: list[tuple[str, str]], values: list) -> dict:
+    """Drop PVs that returned None; they go to ``missing`` instead."""
+    kept_pv_loc = [(pv, loc) for (pv, loc), v in zip(pv_loc, values) if v is not None]
+    if not kept_pv_loc:
+        raise RuntimeError("All PVs returned None on first read; nothing to archive.")
+    return dict(
+        kept_pv_loc=kept_pv_loc,
+        kept_values=[v for v in values if v is not None],
+        missing=[pv for (pv, _), v in zip(pv_loc, values) if v is None],
+    )
+
+
 def _run(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str],
@@ -330,18 +342,9 @@ def _run(
     first_values = _initial_read(pvs, caget_timeout)
     first_ts = _isotime()
 
-    missing = [pv for pv, v in zip(pvs, first_values) if v is None]
-    kept_pv_loc = [(pv, loc) for (pv, loc), v in zip(pv_loc, first_values) if v is not None]
-    kept_values = [v for v in first_values if v is not None]
-
-    if not kept_pv_loc:
-        raise RuntimeError("All PVs returned None on first read; nothing to archive.")
-
     archive_kwargs = dict(
-        kept_pv_loc=kept_pv_loc,
-        kept_values=kept_values,
+        **_split_first_read(pv_loc, first_values),
         first_ts=first_ts,
-        missing=missing,
         n_samples=n_samples,
         rate_hz=rate_hz,
         duration_s=duration_s,
@@ -514,19 +517,45 @@ def _append_row_notes(batch: h5py.Group, notes: str, metadata: dict | None) -> N
     batch.attrs["run_information_notes"] = json.dumps(payload, default=_json_default)
 
 
-def _append_snapshot(
-    batch: h5py.Group, *, notes: str, metadata: dict | None, caget_timeout: float
-) -> None:
-    """Read ``batch``'s PVs once more and append them as a new row.
+def _batch_pvs(batch: h5py.Group) -> set[str]:
+    return {name for name in batch["observables"] if name != "Timestamp"}
 
-    The PV list is the batch's existing observables; failed reads are
+
+def _new_snapshot_batch(
+    root: h5py.Group,
+    pv_loc: list[tuple[str, str]],
+    values: list,
+    *,
+    run_source: str,
+    caget_timeout: float,
+) -> h5py.Group:
+    """Write already-read ``values`` as a new one-row batch under ``root``."""
+    return _archive_into(
+        root,
+        **_split_first_read(pv_loc, values),
+        first_ts=_isotime(),
+        n_samples=1,
+        rate_hz=None,
+        duration_s=None,
+        run_source=run_source,
+        notes="",
+        metadata=None,
+        caget_timeout=caget_timeout,
+        rollback_on_failure=True,
+    )
+
+
+def _append_row(
+    batch: h5py.Group, pvs: list[str], values: list, *, notes: str, metadata: dict | None
+) -> None:
+    """Append already-read ``values`` as a new row of ``batch``.
+
+    PVs without a dataset in ``batch`` are ignored; failed reads are
     NaN/``""`` filled as in :func:`continuous`.
     """
     obs = batch["observables"]
     ts_dset = obs["Timestamp"]
     datasets = {name: d for name, d in obs.items() if name != "Timestamp"}
-    pvs = list(datasets)
-    values = _subsequent_read(pvs, caget_timeout)
     i = ts_dset.shape[0]
     _write_sample(datasets, ts_dset, i, pvs, values, _isotime())
     batch.attrs["batch_dims"] = np.array([i + 1], dtype=np.int64)
