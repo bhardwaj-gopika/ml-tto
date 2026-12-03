@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import time
+import uuid
 from pathlib import Path
 from typing import Iterable, Union
 
@@ -54,18 +55,28 @@ def _resolve_pvs(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str],
     include_inactive: bool,
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
 ) -> list[tuple[str, str]]:
     """Return a dedup list of ``(pv, location)`` pairs.
 
     First occurrence wins (preserves the area that introduced the PV).
-    Extras are appended last with ``location=""``.
+    Extras are appended last with ``location=""``. With ``model_pvs_only``,
+    area PVs are limited to the DES PVs from ``slac_model.live.get_model_pvs``.
     """
     import slac_db.device as _sdb
+
+    if model_pvs_only:
+        from slac_model.live import get_model_pvs
 
     seen: dict[str, str] = {}
     for area in _as_area_list(areas):
         for device in _sdb.get_devices(area=area, include_inactive=include_inactive):
-            for pv in _sdb.get_all_accessors(device).values():
+            if model_pvs_only:
+                device_pvs = get_model_pvs([device], beampath=beampath)
+            else:
+                device_pvs = _sdb.get_all_accessors(device).values()
+            for pv in device_pvs:
                 if pv not in seen:
                     seen[pv] = area
     for pv in extra_pvs:
@@ -78,9 +89,11 @@ def build_pv_list(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str] = (),
     include_inactive: bool = False,
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
 ) -> list[tuple[str, str]]:
     """Public wrapper around :func:`_resolve_pvs`."""
-    return _resolve_pvs(areas, extra_pvs, include_inactive)
+    return _resolve_pvs(areas, extra_pvs, include_inactive, model_pvs_only, beampath)
 
 
 def _value_shape(v) -> tuple[int, ...]:
@@ -121,11 +134,56 @@ def _missing_fill(d: h5py.Dataset):
 
 
 def _new_batch_id(source: str) -> str:
-    return hashlib.md5(f"{source}|{_isotime()}".encode()).hexdigest()
+    # uuid4 keeps IDs unique when several batches land in one file quickly.
+    return hashlib.md5(f"{source}|{_isotime()}|{uuid.uuid4()}".encode()).hexdigest()
 
 
-def _open_file_and_batch(
-    path: Path,
+def _json_default(o):
+    if isinstance(o, (np.generic, np.ndarray)):
+        return o.tolist()
+    return str(o)
+
+
+def _decode(s) -> str:
+    return s.decode() if isinstance(s, bytes) else str(s)
+
+
+def _check_root(root: h5py.Group) -> None:
+    if root.file.mode == "r":
+        raise ValueError("Target group's file is open read-only.")
+    existing = root.attrs.get("Data_Standard_Version")
+    if existing is not None and _decode(existing) != _DATA_STANDARD_VERSION:
+        raise ValueError(
+            f"Target group has Data_Standard_Version {_decode(existing)!r}; "
+            f"this archiver writes {_DATA_STANDARD_VERSION!r}."
+        )
+
+
+def _root_ids(root: h5py.Group) -> list[str]:
+    raw = root.attrs.get("IDs")
+    if raw is None:
+        return []
+    return [_decode(s) for s in np.atleast_1d(raw)]
+
+
+def _register_batch(root: h5py.Group, batch_id: str) -> None:
+    root.attrs["Data_Standard_Version"] = _DATA_STANDARD_VERSION
+    root.attrs["IDs"] = np.array(
+        _root_ids(root) + [batch_id], dtype=h5py.string_dtype("utf-8")
+    )
+
+
+def _restore_root(root: h5py.Group, had_version: bool, prior_ids: list[str] | None) -> None:
+    if prior_ids is None:
+        root.attrs.pop("IDs", None)
+    else:
+        root.attrs["IDs"] = np.array(prior_ids, dtype=h5py.string_dtype("utf-8"))
+    if not had_version:
+        root.attrs.pop("Data_Standard_Version", None)
+
+
+def _write_batch_attrs(
+    batch: h5py.Group,
     batch_id: str,
     n_samples: int,
     source: str,
@@ -133,13 +191,8 @@ def _open_file_and_batch(
     metadata: dict | None,
     missing_pvs: list[str],
     requested_rate_hz: float | None,
-    duration_s: float | None = None,
-) -> tuple[h5py.File, h5py.Group]:
-    f = h5py.File(path, "w")
-    f.attrs["Data_Standard_Version"] = _DATA_STANDARD_VERSION
-    f.attrs["IDs"] = np.array([batch_id], dtype=h5py.string_dtype("utf-8"))
-
-    batch = f.create_group(batch_id)
+    duration_s: float | None,
+) -> None:
     batch.attrs["Data_Standard_Version"] = _DATA_STANDARD_VERSION
     batch.attrs["ID"] = batch_id
     batch.attrs["batch_dims"] = np.array([n_samples], dtype=np.int64)
@@ -155,8 +208,7 @@ def _open_file_and_batch(
         note_payload["requested_rate_hz"] = requested_rate_hz
     if duration_s is not None:
         note_payload["duration_s_requested"] = duration_s
-    batch.attrs["run_information_notes"] = json.dumps(note_payload)
-    return f, batch
+    batch.attrs["run_information_notes"] = json.dumps(note_payload, default=_json_default)
 
 
 def _create_pv_dataset(
@@ -251,11 +303,24 @@ def _subsequent_read(pvs: list[str], timeout: float) -> list:
     return caget_many(pvs, timeout=timeout)
 
 
+def _split_first_read(pv_loc: list[tuple[str, str]], values: list) -> dict:
+    """Drop PVs that returned None; they go to ``missing`` instead."""
+    kept_pv_loc = [(pv, loc) for (pv, loc), v in zip(pv_loc, values) if v is not None]
+    if not kept_pv_loc:
+        raise RuntimeError("All PVs returned None on first read; nothing to archive.")
+    return dict(
+        kept_pv_loc=kept_pv_loc,
+        kept_values=[v for v in values if v is not None],
+        missing=[pv for (pv, _), v in zip(pv_loc, values) if v is None],
+    )
+
+
 def _run(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str],
     *,
-    path: Union[str, Path],
+    path: Union[str, Path, None],
+    container: h5py.Group | None,
     n_samples: int,
     rate_hz: float | None,
     duration_s: float | None,
@@ -264,9 +329,12 @@ def _run(
     metadata: dict | None,
     caget_timeout: float,
     include_inactive: bool,
-) -> Path:
-    path = Path(path)
-    pv_loc = _resolve_pvs(areas, extra_pvs, include_inactive)
+    model_pvs_only: bool,
+    beampath: str | None,
+) -> Union[Path, h5py.Group]:
+    if container is not None:
+        _check_root(container)
+    pv_loc = _resolve_pvs(areas, extra_pvs, include_inactive, model_pvs_only, beampath)
     if not pv_loc:
         raise ValueError("No PVs resolved for the requested areas / extras.")
     pvs = [p for p, _ in pv_loc]
@@ -274,30 +342,69 @@ def _run(
     first_values = _initial_read(pvs, caget_timeout)
     first_ts = _isotime()
 
-    missing = [pv for pv, v in zip(pvs, first_values) if v is None]
-    kept_pv_loc = [(pv, loc) for (pv, loc), v in zip(pv_loc, first_values) if v is not None]
-    kept_values = [v for v in first_values if v is not None]
-
-    if not kept_pv_loc:
-        raise RuntimeError("All PVs returned None on first read; nothing to archive.")
-
-    batch_id = _new_batch_id(run_source)
-    f, batch = _open_file_and_batch(
-        path=path,
-        batch_id=batch_id,
+    archive_kwargs = dict(
+        **_split_first_read(pv_loc, first_values),
+        first_ts=first_ts,
         n_samples=n_samples,
-        source=run_source,
+        rate_hz=rate_hz,
+        duration_s=duration_s,
+        run_source=run_source,
         notes=notes,
         metadata=metadata,
-        missing_pvs=missing,
-        requested_rate_hz=rate_hz,
-        duration_s=duration_s,
+        caget_timeout=caget_timeout,
     )
+    if container is not None:
+        return _archive_into(container, rollback_on_failure=True, **archive_kwargs)
+
+    path = Path(path)
+    with h5py.File(path, "w") as f:
+        _archive_into(f, rollback_on_failure=False, **archive_kwargs)
+    return path
+
+
+def _archive_into(
+    root: h5py.Group,
+    *,
+    kept_pv_loc: list[tuple[str, str]],
+    kept_values: list,
+    first_ts: str,
+    missing: list[str],
+    n_samples: int,
+    rate_hz: float | None,
+    duration_s: float | None,
+    run_source: str,
+    notes: str,
+    metadata: dict | None,
+    caget_timeout: float,
+    rollback_on_failure: bool,
+) -> h5py.Group:
+    """Write one batch under ``root`` and register it in ``root``'s ``@IDs``.
+
+    With ``rollback_on_failure``, an exception before any row is committed
+    deletes the batch and restores ``root``'s attrs, leaving it unchanged.
+    """
+    had_version = "Data_Standard_Version" in root.attrs
+    prior_ids = _root_ids(root) if "IDs" in root.attrs else None
+    batch_id = _new_batch_id(run_source)
+    batch = root.create_group(batch_id)
+
     ts_dset: h5py.Dataset | None = None
     datasets: dict[str, h5py.Dataset] = {}
     rows_written = 0
     clean_exit = False
     try:
+        _register_batch(root, batch_id)
+        _write_batch_attrs(
+            batch,
+            batch_id=batch_id,
+            n_samples=n_samples,
+            source=run_source,
+            notes=notes,
+            metadata=metadata,
+            missing_pvs=missing,
+            requested_rate_hz=rate_hz,
+            duration_s=duration_s,
+        )
         obs = batch.create_group("observables")
         ts_dset = _create_timestamp_dataset(obs, n_samples)
         for (pv, loc), v in zip(kept_pv_loc, kept_values):
@@ -347,13 +454,14 @@ def _run(
                 )
         clean_exit = True
     finally:
-        try:
+        if rollback_on_failure and not clean_exit and rows_written == 0:
+            del root[batch_id]
+            _restore_root(root, had_version, prior_ids)
+        else:
             _truncate_to_written(
                 batch, ts_dset, datasets, rows_written, n_samples, clean_exit
             )
-        finally:
-            f.close()
-    return path
+    return batch
 
 
 def _truncate_to_written(
@@ -399,22 +507,98 @@ def _truncate_to_written(
         )
 
 
+def _append_row_notes(batch: h5py.Group, notes: str, metadata: dict | None) -> None:
+    """Record per-row ``notes``/``metadata`` under ``run_information_notes.snapshots``."""
+    payload = json.loads(batch.attrs["run_information_notes"])
+    row = {"notes": notes}
+    if metadata:
+        row["metadata"] = metadata
+    payload.setdefault("snapshots", []).append(row)
+    batch.attrs["run_information_notes"] = json.dumps(payload, default=_json_default)
+
+
+def _batch_pvs(batch: h5py.Group) -> set[str]:
+    return {name for name in batch["observables"] if name != "Timestamp"}
+
+
+def _new_snapshot_batch(
+    root: h5py.Group,
+    pv_loc: list[tuple[str, str]],
+    values: list,
+    *,
+    run_source: str,
+    caget_timeout: float,
+) -> h5py.Group:
+    """Write already-read ``values`` as a new one-row batch under ``root``."""
+    return _archive_into(
+        root,
+        **_split_first_read(pv_loc, values),
+        first_ts=_isotime(),
+        n_samples=1,
+        rate_hz=None,
+        duration_s=None,
+        run_source=run_source,
+        notes="",
+        metadata=None,
+        caget_timeout=caget_timeout,
+        rollback_on_failure=True,
+    )
+
+
+def _append_row(
+    batch: h5py.Group, pvs: list[str], values: list, *, notes: str, metadata: dict | None
+) -> None:
+    """Append already-read ``values`` as a new row of ``batch``.
+
+    PVs without a dataset in ``batch`` are ignored; failed reads are
+    NaN/``""`` filled as in :func:`continuous`.
+    """
+    obs = batch["observables"]
+    ts_dset = obs["Timestamp"]
+    datasets = {name: d for name, d in obs.items() if name != "Timestamp"}
+    i = ts_dset.shape[0]
+    _write_sample(datasets, ts_dset, i, pvs, values, _isotime())
+    batch.attrs["batch_dims"] = np.array([i + 1], dtype=np.int64)
+    _append_row_notes(batch, notes, metadata)
+
+
 def snapshot(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str] = (),
     *,
-    path: Union[str, Path],
+    path: Union[str, Path, None] = None,
+    group: h5py.Group | None = None,
     run_source: str = "LCLS",
     notes: str = "",
     metadata: dict | None = None,
     caget_timeout: float = 10.0,
     include_inactive: bool = False,
-) -> Path:
-    """Read every PV once and write a single-sample Cropp-spec HDF5 file."""
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
+) -> Union[Path, h5py.Group]:
+    """Read every PV once and write a single-sample Cropp-spec batch.
+
+    Give exactly one of:
+
+    - ``path``: create (overwrite) a new file; returns the ``Path``.
+    - ``group``: an open, writable ``h5py.File`` or ``h5py.Group`` to append
+      a new batch to; returns the new batch group. ``group`` is treated as
+      the spec root: its ``@IDs`` is extended and ``@Data_Standard_Version``
+      is set if absent (a different existing version raises). If the
+      snapshot fails, ``group`` is left unchanged.
+
+    With ``model_pvs_only``, only the DES PVs ``slac_model`` needs to build a
+    LIVE model are read from each area (``extra_pvs`` are still added).
+    ``beampath`` (``"CU_HXR"``/``"CU_SXR"``) resolves klystron beamcodes;
+    without it, cavity devices are skipped.
+    """
+    if (path is None) == (group is None):
+        raise ValueError("Provide exactly one of path or group.")
     return _run(
         areas,
         extra_pvs,
         path=path,
+        container=group,
         n_samples=1,
         rate_hz=None,
         duration_s=None,
@@ -423,6 +607,8 @@ def snapshot(
         metadata=metadata,
         caget_timeout=caget_timeout,
         include_inactive=include_inactive,
+        model_pvs_only=model_pvs_only,
+        beampath=beampath,
     )
 
 
@@ -439,6 +625,8 @@ def continuous(
     metadata: dict | None = None,
     caget_timeout: float = 5.0,
     include_inactive: bool = False,
+    model_pvs_only: bool = False,
+    beampath: str | None = None,
 ) -> Path:
     """Sample at ``rate_hz`` and accumulate into one Cropp-spec HDF5 file.
 
@@ -447,6 +635,7 @@ def continuous(
     recorded in ``run_information_notes.achieved_rate_hz``.
 
     Exactly one of ``n_samples`` or ``duration_s`` must be provided.
+    ``model_pvs_only`` / ``beampath`` behave as in :func:`snapshot`.
     """
     if (n_samples is None) == (duration_s is None):
         raise ValueError("Provide exactly one of n_samples or duration_s.")
@@ -467,6 +656,7 @@ def continuous(
         areas,
         extra_pvs,
         path=path,
+        container=None,
         n_samples=n_samples,
         rate_hz=rate_hz,
         duration_s=duration_s,
@@ -475,4 +665,6 @@ def continuous(
         metadata=metadata,
         caget_timeout=caget_timeout,
         include_inactive=include_inactive,
+        model_pvs_only=model_pvs_only,
+        beampath=beampath,
     )

@@ -44,6 +44,7 @@ docs = [
     "myst_parser"
 ]
 dev = ["pytest"]
+model = ["slac_model @ git+https://github.com/slaclab/slac-model.git"]
 
 [project.urls]
 Homepage = "https://github.com/slaclab/ml-tto"

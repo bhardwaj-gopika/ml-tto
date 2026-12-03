@@ -9,9 +9,12 @@ import numpy as np
 import pytest
 
 
-def _install_fake_slac_db(areas_to_devices, device_to_accessors):
+def _install_fake_slac_db(areas_to_devices, device_to_accessors, beampath_to_areas=None):
     module = types.ModuleType("slac_db")
     device_mod = types.ModuleType("slac_db.device")
+
+    def get_areas(beampath=None):
+        return sorted((beampath_to_areas or {}).get(beampath, []))
 
     def get_devices(area=None, include_inactive=False):
         return list(areas_to_devices.get(area, []))
@@ -19,11 +22,30 @@ def _install_fake_slac_db(areas_to_devices, device_to_accessors):
     def get_all_accessors(device):
         return dict(device_to_accessors.get(device, {}))
 
+    device_mod.get_areas = get_areas
     device_mod.get_devices = get_devices
     device_mod.get_all_accessors = get_all_accessors
     module.device = device_mod
     sys.modules["slac_db"] = module
     sys.modules["slac_db.device"] = device_mod
+
+
+def _install_fake_slac_model(device_to_model_pvs):
+    module = types.ModuleType("slac_model")
+    live_mod = types.ModuleType("slac_model.live")
+
+    def get_model_pvs(devices, beampath=None):
+        pvs = []
+        for d in devices:
+            if d not in device_to_model_pvs:
+                raise ValueError(f"Unsupported device {d!r}")
+            pvs.extend(device_to_model_pvs[d])
+        return pvs
+
+    live_mod.get_model_pvs = get_model_pvs
+    module.live = live_mod
+    sys.modules["slac_model"] = module
+    sys.modules["slac_model.live"] = live_mod
 
 
 def _install_fake_epics(caget_many_fn):
@@ -37,7 +59,7 @@ def archiver(request):
     missing = object()
     originals = {
         name: sys.modules.get(name, missing)
-        for name in ("slac_db", "slac_db.device", "epics")
+        for name in ("slac_db", "slac_db.device", "slac_model", "slac_model.live", "epics")
     }
 
     def restore_modules():
@@ -59,12 +81,20 @@ def archiver(request):
             "QUAD:IN20:121": {"BACT": "QUAD:IN20:121:BACT", "BCTRL": "QUAD:IN20:121:BCTRL"},
             "QUAD:IN20:361": {"BACT": "QUAD:IN20:361:BACT"},
         },
+        beampath_to_areas={"SC_DIAG0": ["GUNB", "L0B", "HTR", "DIAG0"]},
     )
-    sys.modules.pop("ml_tto.archiving", None)
-    sys.modules.pop("ml_tto.archiving.archiver", None)
+    for name in ("ml_tto.archiving", "ml_tto.archiving.archiver", "ml_tto.archiving.snapshotter"):
+        sys.modules.pop(name, None)
     from ml_tto.archiving import archiver as mod
 
     yield mod
+
+
+@pytest.fixture
+def snapshotter_mod(archiver):
+    from ml_tto.archiving import snapshotter
+
+    return snapshotter
 
 
 def test_build_pv_list_dedup_and_extras(archiver):
@@ -81,6 +111,31 @@ def test_build_pv_list_dedup_and_extras(archiver):
     assert locs["QUAD:IN20:361:BACT"] == "HTR"
     assert locs["OTRS:IN20:571:XRMS"] == ""
     assert pvs[-1] == "OTRS:IN20:571:XRMS"
+
+
+def test_build_pv_list_model_pvs_only(archiver):
+    _install_fake_slac_model(
+        {
+            "SOLN:IN20:121": ["SOLN:IN20:121:BDES"],
+            "QUAD:IN20:121": ["QUAD:IN20:121:BDES"],
+            "QUAD:IN20:361": ["QUAD:IN20:361:BDES"],
+        }
+    )
+    pv_loc = archiver.build_pv_list(
+        ["GUNB", "HTR"], extra_pvs=["X:Y:1:Z"], model_pvs_only=True, beampath="CU_HXR"
+    )
+    assert pv_loc == [
+        ("SOLN:IN20:121:BDES", "GUNB"),
+        ("QUAD:IN20:121:BDES", "GUNB"),
+        ("QUAD:IN20:361:BDES", "HTR"),
+        ("X:Y:1:Z", ""),
+    ]
+
+
+def test_build_pv_list_model_pvs_only_propagates_errors(archiver):
+    _install_fake_slac_model({"SOLN:IN20:121": ["SOLN:IN20:121:BDES"]})
+    with pytest.raises(ValueError, match="Unsupported device 'QUAD:IN20:121'"):
+        archiver.build_pv_list(["GUNB"], model_pvs_only=True)
 
 
 def test_snapshot_writes_spec_conformant_h5(archiver, tmp_path):
@@ -160,6 +215,105 @@ def test_snapshot_handles_string_pv(archiver, tmp_path):
         n = obs["LGPS:IN20:1:BACT"]
         assert n.dtype == np.float64
         assert n[0] == 1.5
+
+
+def _ids(root):
+    return [s.decode() if isinstance(s, bytes) else s for s in root.attrs["IDs"]]
+
+
+def test_snapshot_appends_batches_to_open_group(archiver, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "multi.h5"
+    with h5py.File(out, "w") as f:
+        b1 = archiver.snapshot("GUNB", group=f)
+        b2 = archiver.snapshot("HTR", group=f)
+        assert isinstance(b1, h5py.Group) and isinstance(b2, h5py.Group)
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert len(ids) == 2 and len(set(ids)) == 2
+        assert f.attrs["Data_Standard_Version"] == "0.1.2"
+        for bid in ids:
+            assert tuple(f[bid].attrs["batch_dims"]) == (1,)
+            assert f[bid]["observables"]["Timestamp"].shape == (1,)
+        assert "QUAD:IN20:361:BACT" in f[ids[1]]["observables"]
+        assert "QUAD:IN20:361:BACT" not in f[ids[0]]["observables"]
+
+
+def test_snapshot_appends_to_existing_archive(archiver, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "existing.h5"
+    archiver.snapshot("GUNB", path=out)
+    with h5py.File(out, "r") as f:
+        (first_id,) = _ids(f)
+
+    with h5py.File(out, "a") as f:
+        archiver.snapshot("GUNB", group=f)
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert ids[0] == first_id and len(ids) == 2
+        assert set(ids) == set(f.keys())
+
+
+def test_snapshot_group_rejects_version_mismatch_before_reading(archiver, tmp_path):
+    calls = {"n": 0}
+
+    def fake_caget(pvs, timeout=None):
+        calls["n"] += 1
+        return [1.0] * len(pvs)
+
+    _install_fake_epics(fake_caget)
+
+    with h5py.File(tmp_path / "old.h5", "w") as f:
+        f.attrs["Data_Standard_Version"] = "0.0.1"
+        with pytest.raises(ValueError, match="Data_Standard_Version"):
+            archiver.snapshot("GUNB", group=f)
+    assert calls["n"] == 0
+
+
+def test_snapshot_group_failure_leaves_target_unchanged(archiver, tmp_path, monkeypatch):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "keep.h5"
+    archiver.snapshot("GUNB", path=out)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(archiver, "_write_sample", boom)
+    with h5py.File(out, "a") as f:
+        before_ids, before_keys = _ids(f), set(f.keys())
+        with pytest.raises(RuntimeError, match="write failed"):
+            archiver.snapshot("GUNB", group=f)
+        assert _ids(f) == before_ids
+        assert set(f.keys()) == before_keys
+
+
+def test_snapshot_group_on_fresh_group_rolls_back_root_attrs(archiver, tmp_path, monkeypatch):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+    monkeypatch.setattr(archiver, "_write_sample", lambda *a, **k: 1 / 0)
+
+    with h5py.File(tmp_path / "fresh.h5", "w") as f:
+        with pytest.raises(ZeroDivisionError):
+            archiver.snapshot("GUNB", group=f)
+        assert "IDs" not in f.attrs
+        assert "Data_Standard_Version" not in f.attrs
+        assert len(f.keys()) == 0
+
+
+@pytest.mark.parametrize("use_path, use_group", [(True, True), (False, False)])
+def test_snapshot_requires_exactly_one_target(archiver, tmp_path, use_path, use_group):
+    with h5py.File(tmp_path / "t.h5", "w") as f:
+        kwargs = {}
+        if use_path:
+            kwargs["path"] = tmp_path / "p.h5"
+        if use_group:
+            kwargs["group"] = f
+        with pytest.raises(ValueError, match="exactly one of path or group"):
+            archiver.snapshot("GUNB", **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -289,3 +443,198 @@ def test_continuous_appends_n_samples(archiver, tmp_path):
             d = obs[pv]
             assert d.shape == (5,)
             assert np.all(np.diff(d[:]) == 1.0)
+
+
+def test_snapshotter_appends_each_call_to_one_file(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "run" / "archive.h5"
+    S = snapshotter_mod.Snapshotter
+    with S(out, areas=["GUNB"], extra_pvs=["X:Y:1:Z"], single_batch=False) as s:
+        b1 = s.take_snapshot(notes="emittance", metadata={"emittance_x": np.float32(1.5)})
+        b2 = s.take_snapshot(notes="fel_pulse_intensity", metadata={"n": np.int64(3)})
+        names = [b1.name.strip("/"), b2.name.strip("/")]
+        assert not s.closed
+    assert s.closed
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert ids == names
+        n1 = json.loads(f[ids[0]].attrs["run_information_notes"])
+        n2 = json.loads(f[ids[1]].attrs["run_information_notes"])
+        assert n1["notes"] == "emittance" and n1["metadata"] == {"emittance_x": 1.5}
+        assert n2["metadata"] == {"n": 3}
+        assert "X:Y:1:Z" in f[ids[0]]["observables"]
+
+
+def test_snapshotter_single_batch_appends_rows(snapshotter_mod, tmp_path):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(pvs)
+        # Second read: BCTRL drops out.
+        return [None if len(calls) > 1 and pv.endswith("BCTRL") else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"], single_batch=True) as s:
+        b1 = s.take_snapshot(notes="emittance", metadata={"emittance_x": np.float32(1.5)})
+        b2 = s.take_snapshot(notes="fel_pulse_intensity")
+        assert b1.name == b2.name
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert len(ids) == 1
+        batch = f[ids[0]]
+        assert list(batch.attrs["batch_dims"]) == [2]
+        obs = batch["observables"]
+        assert obs["Timestamp"].shape == (2,)
+        bactl = obs["SOLN:IN20:121:BACT"][:]
+        assert bactl.shape == (2,) and bactl[0] == 1.0
+        assert np.isnan(obs["SOLN:IN20:121:BCTRL"][1])
+        notes = json.loads(batch.attrs["run_information_notes"])
+        assert notes["snapshots"] == [
+            {"notes": "emittance", "metadata": {"emittance_x": 1.5}},
+            {"notes": "fel_pulse_intensity"},
+        ]
+
+
+def test_snapshotter_single_batch_is_default(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+        s.take_snapshot()
+        s.take_snapshot()
+
+    with h5py.File(out, "r") as f:
+        ids = _ids(f)
+        assert len(ids) == 1
+        assert list(f[ids[0]].attrs["batch_dims"]) == [2]
+
+
+def test_snapshotter_new_batch_when_pv_connects(snapshotter_mod, tmp_path):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(pvs)
+        # X:Y:1:Z is down for the first two reads, then connects.
+        return [None if pv == "X:Y:1:Z" and len(calls) <= 2 else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"], extra_pvs=["X:Y:1:Z"]) as s:
+        b1 = s.take_snapshot(notes="a")
+        assert s.take_snapshot(notes="b").name == b1.name
+        b2 = s.take_snapshot(notes="c")
+        assert b2.name != b1.name
+        assert s.take_snapshot(notes="d").name == b2.name
+        assert all("X:Y:1:Z" in pvs for pvs in calls)
+
+    with h5py.File(out, "r") as f:
+        id1, id2 = _ids(f)
+        first, second = f[id1], f[id2]
+        assert list(first.attrs["batch_dims"]) == [2]
+        assert list(second.attrs["batch_dims"]) == [2]
+        assert "X:Y:1:Z" not in first["observables"]
+        assert list(second["observables"]["X:Y:1:Z"][:]) == [1.0, 1.0]
+        n1 = json.loads(first.attrs["run_information_notes"])
+        n2 = json.loads(second.attrs["run_information_notes"])
+        assert n1["missing_pvs"] == ["X:Y:1:Z"]
+        assert "missing_pvs" not in n2
+        assert n2["previous_batch"] == id1
+        assert [r["notes"] for r in n1["snapshots"]] == ["a", "b"]
+        assert [r["notes"] for r in n2["snapshots"]] == ["c", "d"]
+
+
+def test_snapshotter_single_batch_all_missing_leaves_file_unchanged(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [None] * len(pvs))
+
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+        with pytest.raises(RuntimeError, match="All PVs returned None"):
+            s.take_snapshot()
+
+    with h5py.File(out, "r") as f:
+        assert len(f.keys()) == 0
+        assert "IDs" not in f.attrs
+
+
+def test_snapshotter_appends_to_existing_file(snapshotter_mod, archiver, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    out = tmp_path / "existing.h5"
+    archiver.snapshot("GUNB", path=out)
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+        s.take_snapshot()
+
+    with h5py.File(out, "r") as f:
+        assert len(_ids(f)) == 2
+
+
+def test_snapshotter_warns_once_over_size_threshold(snapshotter_mod, tmp_path):
+    import warnings
+
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    with snapshotter_mod.Snapshotter(tmp_path / "a.h5", areas=["GUNB"], size_warning_bytes=1) as s:
+        with pytest.warns(snapshotter_mod.ArchiveSizeWarning, match="threshold"):
+            s.take_snapshot()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", snapshotter_mod.ArchiveSizeWarning)
+            s.take_snapshot()
+
+
+def test_snapshotter_no_warning_under_threshold(snapshotter_mod, tmp_path):
+    import warnings
+
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    with snapshotter_mod.Snapshotter(tmp_path / "a.h5", areas=["GUNB"]) as s:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", snapshotter_mod.ArchiveSizeWarning)
+            s.take_snapshot()
+
+
+def test_snapshotter_beamline_areas(snapshotter_mod, tmp_path):
+    S = snapshotter_mod.Snapshotter
+    with S(tmp_path / "a.h5", beamline="sc_diag0") as s:
+        assert s.areas == ["DIAG0", "GUNB", "HTR", "L0B"]
+    with S(tmp_path / "b.h5", beamline="sc_diag0", areas=["HTR"]) as s:
+        assert s.areas == ["HTR"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [({"beamline": "nope"}, "Unknown beamline"), ({}, "Provide a beamline")],
+)
+def test_snapshotter_rejects_bad_config(snapshotter_mod, tmp_path, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        snapshotter_mod.Snapshotter(tmp_path / "a.h5", **kwargs)
+    assert not (tmp_path / "a.h5").exists()
+
+
+def test_snapshotter_model_pvs_only(snapshotter_mod, tmp_path):
+    _install_fake_slac_model(
+        {"SOLN:IN20:121": ["SOLN:IN20:121:BDES"], "QUAD:IN20:121": ["QUAD:IN20:121:BDES"]}
+    )
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+
+    S = snapshotter_mod.Snapshotter
+    with S(tmp_path / "a.h5", beamline="cu_hxr", areas=["GUNB"], model_pvs_only=True) as s:
+        assert s.beampath == "CU_HXR"
+        batch = s.take_snapshot()
+        assert sorted(batch["observables"]) == [
+            "QUAD:IN20:121:BDES",
+            "SOLN:IN20:121:BDES",
+            "Timestamp",
+        ]
+
+
+def test_snapshotter_closed_raises(snapshotter_mod, tmp_path):
+    s = snapshotter_mod.Snapshotter(tmp_path / "a.h5", areas=["GUNB"])
+    s.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        s.take_snapshot()

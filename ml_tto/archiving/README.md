@@ -31,12 +31,76 @@ continuous(
 Exactly one of `n_samples` / `duration_s` must be set for `continuous`.
 Both entry points return the output `Path`.
 
+### Appending snapshots to an existing file
+
+Pass an open, writable `h5py.File` (or `h5py.Group`) as `group=` instead
+of `path=`. Each call adds a new batch and appends its ID to the group's
+`@IDs`; the new batch group is returned.
+
+```python
+import h5py
+from ml_tto.archiving import snapshot
+
+with h5py.File("/data/gb/gun_snaps.h5", "a") as f:
+    snapshot("GUN", group=f, notes="before quad change")
+    # ... change something ...
+    snapshot("GUN", group=f, notes="after quad change")
+```
+
+The group is treated as the spec root, so pass the file itself to get a
+spec-conformant file. An existing `@Data_Standard_Version` that differs
+from `0.1.2` is rejected before any PVs are read. If a snapshot fails,
+the file is left as it was (no partial batch, `@IDs` unchanged).
+
+### Method-triggered snapshots (`Snapshotter`)
+
+For callers like Badger environments that want a snapshot per measurement
+rather than on a timer. A `Snapshotter` holds one open archive file (created
+or appended to) and, by default, appends each `take_snapshot()` call as a
+row of one batch.
+
+```python
+from ml_tto.archiving import Snapshotter
+
+snap = Snapshotter("/data/gb/run_archive.h5", beamline="cu_hxr")  # or areas=[...]
+snap.take_snapshot(notes="emittance", metadata={"emittance_x": 0.42})
+snap.take_snapshot(notes="fel_pulse_intensity")
+snap.close()                                     # or use as a context manager
+```
+
+- `beamline` is any slac-db beampath; its areas come from
+  `slac_db.device.get_areas` (the full beampath, through the dumps).
+  `areas=` overrides them.
+- The file is flushed after every snapshot.
+- Once the file passes 5 GB (`size_warning_bytes`), an
+  `ArchiveSizeWarning` is emitted (once per instance) and logged.
+  Snapshots keep going.
+- `metadata` may contain numpy scalars/arrays; they're converted for JSON.
+- `model_pvs_only=True` limits area PVs to what a LIVE model needs (see below);
+  `beampath` defaults to `beamline.upper()`.
+- `single_batch=True` (default) appends each snapshot as a row of one batch
+  (shape `(N, ...)`, like `continuous`); `single_batch=False` makes one
+  batch per call. Per-call `notes`/`metadata` are stored in order under
+  `run_information_notes["snapshots"]`.
+- In single-batch mode every configured PV is read on each call. A PV
+  that drops out is NaN/`""` filled in the current batch. A PV that
+  connects without a dataset in the current batch (e.g. it was in
+  `missing_pvs`) starts a new batch, whose notes record `previous_batch`.
+  A PV that stays dead costs up to `caget_timeout` on every snapshot.
+
 ## What gets archived
 
 For each area, PVs come from `slac_db.device.get_all_accessors(device)` —
 the curated accessor→PV mapping, not the full address book. Extras are
 appended verbatim with `location=""`. Dedup is applied across overlapping
 areas; first area to introduce a PV wins the `@location` tag.
+
+With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
+`Snapshotter`), each device is instead resolved with
+[`slac_model.live.get_model_pvs`](https://github.com/slaclab/slac-model/blob/main/slac_model/live.py):
+`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities. Errors
+from `get_model_pvs` (unsupported devices, cavities without
+`beampath="CU_HXR"`/`"CU_SXR"`) propagate. Requires `pip install ml_tto[model]`.
 
 ## File layout (Cropp SPEC v0.1.2)
 

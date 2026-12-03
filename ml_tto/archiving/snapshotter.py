@@ -1,0 +1,218 @@
+"""Method-triggered PV snapshots appended to one HDF5 archive file.
+
+Intended for Badger environments: create one :class:`Snapshotter` per run and
+call :meth:`Snapshotter.take_snapshot` from ``get_observables`` whenever a
+measurement (FEL pulse intensity, automatic emittance, ...) completes. By
+default every call appends a row to one Cropp-spec batch in the same file.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import warnings
+from pathlib import Path
+from typing import Iterable
+
+import h5py
+
+from ml_tto.archiving.archiver import (
+    _append_row,
+    _append_row_notes,
+    _batch_pvs,
+    _check_root,
+    _initial_read,
+    _new_snapshot_batch,
+    _resolve_pvs,
+    snapshot,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SIZE_WARNING_BYTES = 5 * 1000**3  # 5 GB
+
+
+class ArchiveSizeWarning(UserWarning):
+    """The archive file has grown past the configured size threshold."""
+
+
+class Snapshotter:
+    """Owns an open HDF5 archive and appends a PV snapshot per call.
+
+    Parameters
+    ----------
+    path
+        Archive file. Created if missing, appended to if it exists.
+    beamline
+        slac-db beampath (e.g. ``"cu_hxr"``, case-insensitive); its areas come
+        from ``slac_db.device.get_areas``. Ignored for area selection if
+        ``areas`` is given.
+    areas
+        slac-db areas to archive; overrides the beamline's areas.
+    extra_pvs
+        PVs archived in addition to the areas' accessors.
+    size_warning_bytes
+        Emit :class:`ArchiveSizeWarning` once the file exceeds this size.
+    model_pvs_only
+        Archive only the DES PVs ``slac_model`` needs for a LIVE model.
+    beampath
+        Beam path for klystron beamcodes; defaults to ``beamline.upper()``.
+    single_batch
+        Append every snapshot as a row of one batch (default) instead of
+        creating a batch per call. Per-call ``notes``/``metadata`` go to
+        ``run_information_notes["snapshots"]``, one entry per row. All
+        configured PVs are read on every call: failed reads are NaN/``""``
+        filled, and a PV that connects without a dataset in the current
+        batch starts a new batch, whose notes record ``previous_batch``.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        beamline: str | None = None,
+        areas: Iterable[str] | None = None,
+        extra_pvs: Iterable[str] = (),
+        run_source: str = "LCLS",
+        size_warning_bytes: int = DEFAULT_SIZE_WARNING_BYTES,
+        caget_timeout: float = 10.0,
+        include_inactive: bool = False,
+        model_pvs_only: bool = False,
+        beampath: str | None = None,
+        single_batch: bool = True,
+    ):
+        self.beamline = beamline
+        if areas is not None:
+            self.areas = list(areas)
+        elif beamline is not None:
+            import slac_db.device as _sdb
+
+            self.areas = _sdb.get_areas(beamline.upper())
+            if not self.areas:
+                raise ValueError(f"Unknown beamline {beamline!r}; no areas in slac-db.")
+        else:
+            self.areas = []
+        self.extra_pvs = list(extra_pvs)
+        if not self.areas and not self.extra_pvs:
+            raise ValueError("Provide a beamline, areas, or extra_pvs to archive.")
+
+        self.run_source = run_source
+        self.size_warning_bytes = size_warning_bytes
+        self.caget_timeout = caget_timeout
+        self.include_inactive = include_inactive
+        self.model_pvs_only = model_pvs_only
+        if beampath is None and beamline is not None:
+            beampath = beamline.upper()
+        self.beampath = beampath
+        self.single_batch = single_batch
+        self._batch: h5py.Group | None = None
+        self._pv_loc: list[tuple[str, str]] | None = None
+        self._size_warned = False
+
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = h5py.File(self.path, "a")
+
+    @property
+    def file(self) -> h5py.File:
+        return self._file
+
+    @property
+    def closed(self) -> bool:
+        return not self._file.id.valid
+
+    @property
+    def size_bytes(self) -> int:
+        return os.path.getsize(self.path)
+
+    def take_snapshot(self, notes: str = "", metadata: dict | None = None) -> h5py.Group:
+        """Read all configured PVs once and append them as a new batch (or row)."""
+        if self.closed:
+            raise RuntimeError(f"Snapshotter for {self.path} is closed.")
+        if self.single_batch:
+            batch = self._take_row(notes, metadata)
+        else:
+            batch = snapshot(
+                self.areas,
+                self.extra_pvs,
+                group=self._file,
+                run_source=self.run_source,
+                notes=notes,
+                metadata=metadata,
+                caget_timeout=self.caget_timeout,
+                include_inactive=self.include_inactive,
+                model_pvs_only=self.model_pvs_only,
+                beampath=self.beampath,
+            )
+        self._file.flush()
+        self._check_size()
+        return batch
+
+    def _take_row(self, notes: str, metadata: dict | None) -> h5py.Group:
+        """Append a row to the current batch, or start one if the PV set grew."""
+        if self._pv_loc is None:
+            _check_root(self._file)
+            pv_loc = _resolve_pvs(
+                self.areas,
+                self.extra_pvs,
+                self.include_inactive,
+                self.model_pvs_only,
+                self.beampath,
+            )
+            if not pv_loc:
+                raise ValueError("No PVs resolved for the requested areas / extras.")
+            self._pv_loc = pv_loc
+
+        pvs = [pv for pv, _ in self._pv_loc]
+        values = _initial_read(pvs, self.caget_timeout)
+
+        previous = self._batch
+        if previous is not None:
+            connected = {pv for pv, v in zip(pvs, values) if v is not None}
+            new_pvs = sorted(connected - _batch_pvs(previous))
+            if not new_pvs:
+                _append_row(previous, pvs, values, notes=notes, metadata=metadata)
+                return previous
+            logger.warning(
+                "PVs %s have no dataset in batch %s; starting a new batch",
+                new_pvs,
+                previous.attrs["ID"],
+            )
+
+        batch = _new_snapshot_batch(
+            self._file,
+            self._pv_loc,
+            values,
+            run_source=self.run_source,
+            caget_timeout=self.caget_timeout,
+        )
+        if previous is not None:
+            payload = json.loads(batch.attrs["run_information_notes"])
+            payload["previous_batch"] = previous.attrs["ID"]
+            batch.attrs["run_information_notes"] = json.dumps(payload)
+        _append_row_notes(batch, notes, metadata)
+        self._batch = batch
+        return batch
+
+    def _check_size(self) -> None:
+        size = self.size_bytes
+        if size > self.size_warning_bytes and not self._size_warned:
+            self._size_warned = True
+            msg = (
+                f"Archive {self.path} is {size / 1e9:.2f} GB, over the "
+                f"{self.size_warning_bytes / 1e9:.2f} GB threshold; consider "
+                "starting a new file or trimming archive areas."
+            )
+            logger.warning(msg)
+            warnings.warn(msg, ArchiveSizeWarning, stacklevel=3)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._file.close()
+
+    def __enter__(self) -> Snapshotter:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
