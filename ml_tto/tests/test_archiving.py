@@ -9,15 +9,21 @@ import numpy as np
 import pytest
 
 
-def _install_fake_slac_db(areas_to_devices, device_to_accessors, beampath_to_areas=None):
+def _install_fake_slac_db(
+    areas_to_devices, device_to_accessors, beampath_to_areas=None, device_types=None
+):
     module = types.ModuleType("slac_db")
     device_mod = types.ModuleType("slac_db.device")
 
     def get_areas(beampath=None):
         return sorted((beampath_to_areas or {}).get(beampath, []))
 
-    def get_devices(area=None, include_inactive=False):
-        return list(areas_to_devices.get(area, []))
+    def get_devices(area=None, device_type=None, beampath=None, include_inactive=False):
+        devices = list(areas_to_devices.get(area, []))
+        if device_type is None:
+            return devices
+        wanted = [device_type] if isinstance(device_type, str) else list(device_type)
+        return [d for d in devices if (device_types or {}).get(d) in wanted]
 
     def get_all_accessors(device):
         return dict(device_to_accessors.get(device, {}))
@@ -75,13 +81,22 @@ def archiver(request):
         areas_to_devices={
             "GUNB": ["SOLN:IN20:121", "QUAD:IN20:121"],
             "HTR": ["QUAD:IN20:121", "QUAD:IN20:361"],
+            "DL1": ["QUAD:IN20:361", "OTRS:IN20:571", "YAGS:IN20:241"],
         },
         device_to_accessors={
             "SOLN:IN20:121": {"BACT": "SOLN:IN20:121:BACT", "BCTRL": "SOLN:IN20:121:BCTRL"},
             "QUAD:IN20:121": {"BACT": "QUAD:IN20:121:BACT", "BCTRL": "QUAD:IN20:121:BCTRL"},
             "QUAD:IN20:361": {"BACT": "QUAD:IN20:361:BACT"},
+            "OTRS:IN20:571": {
+                "image": "OTRS:IN20:571:IMAGE",
+                "resolution": "OTRS:IN20:571:RESOLUTION",
+                "target_control": "OTRS:IN20:571:PNEUMATIC",
+            },
+            # profile monitor without a target_control accessor
+            "YAGS:IN20:241": {"image": "YAGS:IN20:241:IMAGE"},
         },
         beampath_to_areas={"SC_DIAG0": ["GUNB", "L0B", "HTR", "DIAG0"]},
+        device_types={"OTRS:IN20:571": "PROF", "YAGS:IN20:241": "PROF", "QUAD:IN20:361": "QUAD"},
     )
     for name in ("ml_tto.archiving", "ml_tto.archiving.archiver", "ml_tto.archiving.snapshotter"):
         sys.modules.pop(name, None)
@@ -638,3 +653,112 @@ def test_snapshotter_closed_raises(snapshotter_mod, tmp_path):
     s.close()
     with pytest.raises(RuntimeError, match="closed"):
         s.take_snapshot()
+
+
+SCREEN_STATUS = "OTRS:IN20:571:PNEUMATIC"
+SCREEN_PVS = {"OTRS:IN20:571:IMAGE", "OTRS:IN20:571:RESOLUTION"}
+
+
+def _screen_epics(inserted_by_call):
+    """Fake caget_many: screen status from ``inserted_by_call`` per status read.
+
+    Returns the list of PV lists requested, one entry per caget_many call.
+    """
+    calls = []
+    status_reads = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(list(pvs))
+        out = []
+        for pv in pvs:
+            if pv == SCREEN_STATUS:
+                status_reads.append(pv)
+                out.append(inserted_by_call[len(status_reads) - 1])
+            elif pv.endswith(":IMAGE"):
+                out.append(np.ones((2, 3)))
+            else:
+                out.append(1.0)
+        return out
+
+    _install_fake_epics(fake_caget)
+    return calls
+
+
+def _read_pvs(calls):
+    return {pv for pvs in calls for pv in pvs}
+
+
+def test_build_pv_list_screens_and_exclusions(archiver):
+    pvs = {pv for pv, _ in archiver.build_pv_list(["DL1"])}
+    assert SCREEN_PVS | {SCREEN_STATUS, "YAGS:IN20:241:IMAGE", "QUAD:IN20:361:BACT"} == pvs
+
+    pvs = {pv for pv, _ in archiver.build_pv_list(["DL1"], exclude_device_types=["PROF"])}
+    assert pvs == {"QUAD:IN20:361:BACT"}
+
+
+def test_snapshot_skips_retracted_screen(archiver, tmp_path):
+    calls = _screen_epics([0])
+    out = tmp_path / "snap.h5"
+    archiver.snapshot(["DL1"], path=out)
+
+    assert not SCREEN_PVS & _read_pvs(calls)
+    with h5py.File(out, "r") as f:
+        batch = f[_ids(f)[0]]
+        obs = batch["observables"]
+        assert obs[SCREEN_STATUS][0] == 0
+        assert not SCREEN_PVS & set(obs)
+        # profile monitor without target_control is archived ungated
+        assert "YAGS:IN20:241:IMAGE" in obs
+        assert "missing_pvs" not in json.loads(batch.attrs["run_information_notes"])
+
+
+def test_snapshot_reads_inserted_screen(archiver, tmp_path):
+    _screen_epics([1])
+    out = tmp_path / "snap.h5"
+    archiver.snapshot(["DL1"], path=out)
+
+    with h5py.File(out, "r") as f:
+        obs = f[_ids(f)[0]]["observables"]
+        assert SCREEN_PVS <= set(obs)
+        assert obs["OTRS:IN20:571:IMAGE"].shape == (1, 2, 3)
+
+
+def test_snapshot_gate_screens_off_reads_everything(archiver, tmp_path):
+    calls = _screen_epics([0])
+    archiver.snapshot(["DL1"], path=tmp_path / "snap.h5", gate_screens=False)
+    assert SCREEN_PVS <= _read_pvs(calls)
+
+
+def test_snapshotter_screen_insert_and_retract(snapshotter_mod, tmp_path):
+    calls = _screen_epics([0, 1, 0])
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["DL1"]) as s:
+        b1 = s.take_snapshot()
+        n_retracted = len(calls)
+        b2 = s.take_snapshot()  # inserted: new PVs -> new batch
+        assert b2.name != b1.name
+        mark = len(calls)
+        assert s.take_snapshot().name == b2.name  # retracted again: same batch
+        assert not SCREEN_PVS & _read_pvs(calls[:n_retracted] + calls[mark:])
+
+    with h5py.File(out, "r") as f:
+        _, id2 = _ids(f)
+        obs = f[id2]["observables"]
+        image = obs["OTRS:IN20:571:IMAGE"]
+        assert image.shape == (2, 2, 3)
+        np.testing.assert_array_equal(image[0], np.ones((2, 3)))
+        assert np.isnan(image[1]).all()
+        assert list(obs[SCREEN_STATUS][:]) == [1.0, 0.0]
+
+
+def test_continuous_screen_retracted_mid_run(archiver, tmp_path):
+    calls = _screen_epics([1, 1, 0])
+    out = tmp_path / "stream.h5"
+    archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=3)
+
+    assert "OTRS:IN20:571:IMAGE" not in calls[-1]
+    with h5py.File(out, "r") as f:
+        image = f[_ids(f)[0]]["observables"]["OTRS:IN20:571:IMAGE"]
+        assert image.shape == (3, 2, 3)
+        assert not np.isnan(image[:2]).any()
+        assert np.isnan(image[2]).all()

@@ -95,6 +95,28 @@ the curated accessor→PV mapping, not the full address book. Extras are
 appended verbatim with `location=""`. Dedup is applied across overlapping
 areas; first area to introduce a PV wins the `@location` tag.
 
+### Screens (profile monitors)
+
+Screen images (e.g. 1024×1024 on OTR2) dominate the data volume, so by
+default (`gate_screens=True`) profile monitors (slac-db device type `PROF`)
+are only archived while inserted:
+
+- The screen's `target_control` accessor (e.g. `OTRS:IN20:571:PNEUMATIC`)
+  is read on every snapshot/sample and archived.
+- Its other accessors (image, resolution, ...) are read in a second
+  `caget_many` only if `target_control` reads `1` (inserted).
+- Retracted screens' PVs are not listed in `missing_pvs`. In a multi-row
+  batch, rows taken while a screen is retracted are left unwritten: they
+  read back as NaN and take no disk space.
+- `Snapshotter`: a screen inserted after its batch started has no
+  datasets yet, so it starts a new batch (`previous_batch` set).
+  `continuous`: only screens inserted at the first sample are archived.
+- A profile monitor without a `target_control` accessor is archived
+  ungated (a warning is logged).
+
+`exclude_device_types=["PROF", ...]` drops whole device types from the
+PV list; `gate_screens=False` restores reading every screen PV.
+
 With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
 `Snapshotter`), each device is instead resolved with
 [`slac_model.live.get_model_pvs`](https://github.com/slaclab/slac-model/blob/main/slac_model/live.py):
