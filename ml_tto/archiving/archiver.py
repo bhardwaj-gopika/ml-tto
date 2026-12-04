@@ -57,6 +57,7 @@ def _resolve_pvs(
     include_inactive: bool,
     model_pvs_only: bool = False,
     beampath: str | None = None,
+    exclude_device_types: Union[str, Iterable[str]] = (),
 ) -> list[tuple[str, str]]:
     """Return a dedup list of ``(pv, location)`` pairs.
 
@@ -69,9 +70,27 @@ def _resolve_pvs(
     if model_pvs_only:
         from slac_model.live import get_model_pvs
 
+    excluded_types = (
+        [exclude_device_types]
+        if isinstance(exclude_device_types, str)
+        else list(exclude_device_types)
+    )
     seen: dict[str, str] = {}
     for area in _as_area_list(areas):
+        excluded_devices = (
+            set(
+                _sdb.get_devices(
+                    area=area,
+                    device_type=excluded_types,
+                    include_inactive=include_inactive,
+                )
+            )
+            if excluded_types
+            else set()
+        )
         for device in _sdb.get_devices(area=area, include_inactive=include_inactive):
+            if device in excluded_devices:
+                continue
             if model_pvs_only:
                 device_pvs = get_model_pvs([device], beampath=beampath)
             else:
@@ -91,9 +110,17 @@ def build_pv_list(
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
+    *,
+    exclude_device_types: Union[str, Iterable[str]] = (),
 ) -> list[tuple[str, str]]:
-    """Public wrapper around :func:`_resolve_pvs`."""
-    return _resolve_pvs(areas, extra_pvs, include_inactive, model_pvs_only, beampath)
+    """Resolve area PVs, excluding slac-db device types while retaining extras.
+
+    ``exclude_device_types`` accepts one case-sensitive type string or an
+    iterable of type strings, such as ``["PROF"]``.
+    """
+    return _resolve_pvs(
+        areas, extra_pvs, include_inactive, model_pvs_only, beampath, exclude_device_types
+    )
 
 
 def _value_shape(v) -> tuple[int, ...]:
@@ -331,10 +358,13 @@ def _run(
     include_inactive: bool,
     model_pvs_only: bool,
     beampath: str | None,
+    exclude_device_types: Union[str, Iterable[str]],
 ) -> Union[Path, h5py.Group]:
     if container is not None:
         _check_root(container)
-    pv_loc = _resolve_pvs(areas, extra_pvs, include_inactive, model_pvs_only, beampath)
+    pv_loc = _resolve_pvs(
+        areas, extra_pvs, include_inactive, model_pvs_only, beampath, exclude_device_types
+    )
     if not pv_loc:
         raise ValueError("No PVs resolved for the requested areas / extras.")
     pvs = [p for p, _ in pv_loc]
@@ -575,6 +605,7 @@ def snapshot(
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
+    exclude_device_types: Union[str, Iterable[str]] = (),
 ) -> Union[Path, h5py.Group]:
     """Read every PV once and write a single-sample Cropp-spec batch.
 
@@ -591,6 +622,8 @@ def snapshot(
     LIVE model are read from each area (``extra_pvs`` are still added).
     ``beampath`` (``"CU_HXR"``/``"CU_SXR"``) resolves klystron beamcodes;
     without it, cavity devices are skipped.
+    ``exclude_device_types`` excludes area devices by their slac-db type;
+    explicitly supplied ``extra_pvs`` are unaffected.
     """
     if (path is None) == (group is None):
         raise ValueError("Provide exactly one of path or group.")
@@ -609,6 +642,7 @@ def snapshot(
         include_inactive=include_inactive,
         model_pvs_only=model_pvs_only,
         beampath=beampath,
+        exclude_device_types=exclude_device_types,
     )
 
 
@@ -627,6 +661,7 @@ def continuous(
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
+    exclude_device_types: Union[str, Iterable[str]] = (),
 ) -> Path:
     """Sample at ``rate_hz`` and accumulate into one Cropp-spec HDF5 file.
 
@@ -635,7 +670,8 @@ def continuous(
     recorded in ``run_information_notes.achieved_rate_hz``.
 
     Exactly one of ``n_samples`` or ``duration_s`` must be provided.
-    ``model_pvs_only`` / ``beampath`` behave as in :func:`snapshot`.
+    ``model_pvs_only``, ``beampath``, and ``exclude_device_types`` behave
+    as in :func:`snapshot`.
     """
     if (n_samples is None) == (duration_s is None):
         raise ValueError("Provide exactly one of n_samples or duration_s.")
@@ -667,4 +703,5 @@ def continuous(
         include_inactive=include_inactive,
         model_pvs_only=model_pvs_only,
         beampath=beampath,
+        exclude_device_types=exclude_device_types,
     )

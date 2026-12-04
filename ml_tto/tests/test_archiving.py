@@ -9,15 +9,21 @@ import numpy as np
 import pytest
 
 
-def _install_fake_slac_db(areas_to_devices, device_to_accessors, beampath_to_areas=None):
+def _install_fake_slac_db(
+    areas_to_devices, device_to_accessors, beampath_to_areas=None, device_to_type=None
+):
     module = types.ModuleType("slac_db")
     device_mod = types.ModuleType("slac_db.device")
 
     def get_areas(beampath=None):
         return sorted((beampath_to_areas or {}).get(beampath, []))
 
-    def get_devices(area=None, include_inactive=False):
-        return list(areas_to_devices.get(area, []))
+    def get_devices(area=None, device_type=None, include_inactive=False):
+        devices = areas_to_devices.get(area, [])
+        if device_type is not None:
+            types = {device_type} if isinstance(device_type, str) else set(device_type)
+            devices = [d for d in devices if (device_to_type or {}).get(d) in types]
+        return list(devices)
 
     def get_all_accessors(device):
         return dict(device_to_accessors.get(device, {}))
@@ -95,6 +101,85 @@ def snapshotter_mod(archiver):
     from ml_tto.archiving import snapshotter
 
     return snapshotter
+
+
+@pytest.fixture
+def typed_devices(archiver):
+    _install_fake_slac_db(
+        areas_to_devices={
+            "A": ["OTRS:1", "QUAD:1"],
+            "B": ["OTRS:1", "SOLN:1"],
+        },
+        device_to_accessors={
+            "OTRS:1": {"IMAGE": "OTRS:1:IMAGE"},
+            "QUAD:1": {"BACT": "QUAD:1:BACT"},
+            "SOLN:1": {"BACT": "SOLN:1:BACT"},
+        },
+        device_to_type={"OTRS:1": "PROF", "QUAD:1": "QUAD", "SOLN:1": "SOLN"},
+    )
+    return archiver
+
+
+@pytest.mark.parametrize("exclude", ["PROF", ["PROF"], iter(["PROF"])])
+def test_build_pv_list_excludes_db_device_types(typed_devices, exclude):
+    assert typed_devices.build_pv_list(
+        ["A", "B"], extra_pvs=["OTRS:1:IMAGE"], exclude_device_types=exclude
+    ) == [
+        ("QUAD:1:BACT", "A"),
+        ("SOLN:1:BACT", "B"),
+        ("OTRS:1:IMAGE", ""),
+    ]
+
+
+def test_exclude_multiple_types_before_model_lookup(typed_devices):
+    _install_fake_slac_model({"SOLN:1": ["SOLN:1:BDES"]})
+    assert typed_devices.build_pv_list(
+        ["A", "B"], model_pvs_only=True, exclude_device_types=["PROF", "QUAD"]
+    ) == [("SOLN:1:BDES", "B")]
+
+
+def test_exclude_types_uses_include_inactive(typed_devices, monkeypatch):
+    import slac_db.device as device
+
+    calls = []
+    get_devices = device.get_devices
+
+    def recording_get_devices(*args, **kwargs):
+        calls.append(kwargs)
+        return get_devices(*args, **kwargs)
+
+    monkeypatch.setattr(device, "get_devices", recording_get_devices)
+    assert typed_devices.build_pv_list(
+        "A", include_inactive=True, exclude_device_types=["PROF", "QUAD"]
+    ) == []
+    assert len(calls) == 2
+    assert all(call["include_inactive"] is True for call in calls)
+
+
+@pytest.mark.parametrize("method", ["snapshot", "continuous", "single", "multiple"])
+def test_archive_excludes_device_types(typed_devices, tmp_path, method):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+    path = tmp_path / "archive.h5"
+    kwargs = dict(
+        areas=["A", "B"],
+        extra_pvs=["OTRS:1:IMAGE"],
+        exclude_device_types=iter(["PROF"]),
+    )
+    if method == "snapshot":
+        typed_devices.snapshot(path=path, **kwargs)
+    elif method == "continuous":
+        typed_devices.continuous(path=path, n_samples=1, **kwargs)
+    else:
+        from ml_tto.archiving import Snapshotter
+
+        with Snapshotter(path, single_batch=method == "single", **kwargs) as s:
+            s.take_snapshot()
+            s.take_snapshot()
+    with h5py.File(path, "r") as f:
+        for batch_id in _ids(f):
+            obs = f[batch_id]["observables"]
+            assert set(obs) == {"Timestamp", "QUAD:1:BACT", "SOLN:1:BACT", "OTRS:1:IMAGE"}
+            assert obs["OTRS:1:IMAGE"].attrs["location"] == ""
 
 
 def test_build_pv_list_dedup_and_extras(archiver):
