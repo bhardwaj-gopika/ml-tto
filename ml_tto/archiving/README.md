@@ -95,6 +95,11 @@ the curated accessor→PV mapping, not the full address book. Extras are
 appended verbatim with `location=""`. Dedup is applied across overlapping
 areas; first area to introduce a PV wins the `@location` tag.
 
+Pass `exclude_device_types=["PROF"]` to `build_pv_list`, `snapshot`,
+`continuous`, or `Snapshotter` to omit devices with those slac-db device
+types. A single type string is also accepted. Matching is case-sensitive,
+and explicitly supplied `extra_pvs` are still included.
+
 With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
 `Snapshotter`), each device is instead resolved with
 [`slac_model.live.get_model_pvs`](https://github.com/slaclab/slac-model/blob/main/slac_model/live.py):
