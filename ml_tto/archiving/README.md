@@ -108,9 +108,11 @@ are only archived while inserted:
 - Retracted screens' PVs are not listed in `missing_pvs`. In a multi-row
   batch, rows taken while a screen is retracted are left unwritten: they
   read back as NaN and take no disk space.
-- `Snapshotter`: a screen inserted after its batch started has no
-  datasets yet, so it starts a new batch (`previous_batch` set).
-  `continuous`: only screens inserted at the first sample are archived.
+- A screen inserted after its batch started has no datasets yet, so it
+  starts a new batch in the same file, whose notes record
+  `previous_batch`. For `continuous` the old batch is marked
+  `ended_by: "screen_inserted"` and sampling carries on within the same
+  `n_samples` / `duration_s` budget.
 - A profile monitor without a `target_control` accessor is archived
   ungated (a warning is logged).
 

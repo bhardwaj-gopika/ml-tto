@@ -8,7 +8,6 @@ default every call appends a row to one Cropp-spec batch in the same file.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import warnings
@@ -203,11 +202,8 @@ class Snapshotter:
             values,
             run_source=self.run_source,
             caget_timeout=self.caget_timeout,
+            previous_batch=None if previous is None else previous.attrs["ID"],
         )
-        if previous is not None:
-            payload = json.loads(batch.attrs["run_information_notes"])
-            payload["previous_batch"] = previous.attrs["ID"]
-            batch.attrs["run_information_notes"] = json.dumps(payload)
         _append_row_notes(batch, notes, metadata)
         self._batch = batch
         return batch

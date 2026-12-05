@@ -446,31 +446,62 @@ def _run(
     )
     if not plan.always:
         raise ValueError("No PVs resolved for the requested areas / extras.")
+    deadline_mono = time.monotonic() + duration_s if duration_s is not None else None
 
-    pvs, first_values = _read(plan, caget_timeout)
-    first_ts = _isotime()
-    locations = dict(plan.pv_loc())
-    split = _split_first_read([(pv, locations[pv]) for pv in pvs], first_values)
+    def archive(root: h5py.Group, rollback_on_failure: bool) -> h5py.Group:
+        """Write batches until done; a screen inserted mid-run starts a new one."""
+        locations = dict(plan.pv_loc())
+        remaining = n_samples
+        previous_batch = None
+        first = None
+        while True:
+            pvs, first_values = _read(plan, caget_timeout)
+            split = _split_first_read([(pv, locations[pv]) for pv in pvs], first_values)
+            batch, screen_inserted = _archive_into(
+                root,
+                **split,
+                plan=plan.restrict({pv for pv, _ in split["kept_pv_loc"]}),
+                full_plan=plan,
+                first_ts=_isotime(),
+                n_samples=remaining,
+                rate_hz=rate_hz,
+                duration_s=duration_s,
+                deadline_mono=deadline_mono,
+                previous_batch=previous_batch,
+                run_source=run_source,
+                notes=notes,
+                metadata=metadata,
+                caget_timeout=caget_timeout,
+                rollback_on_failure=rollback_on_failure,
+            )
+            first = first if first is not None else batch
+            remaining -= int(batch.attrs["batch_dims"][0])
+            if not screen_inserted or remaining <= 0:
+                return first
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                return first
+            previous_batch = _decode(batch.attrs["ID"])
 
-    archive_kwargs = dict(
-        **split,
-        plan=plan.restrict({pv for pv, _ in split["kept_pv_loc"]}),
-        first_ts=first_ts,
-        n_samples=n_samples,
-        rate_hz=rate_hz,
-        duration_s=duration_s,
-        run_source=run_source,
-        notes=notes,
-        metadata=metadata,
-        caget_timeout=caget_timeout,
-    )
     if container is not None:
-        return _archive_into(container, rollback_on_failure=True, **archive_kwargs)
+        return archive(container, rollback_on_failure=True)
 
     path = Path(path)
     with h5py.File(path, "w") as f:
-        _archive_into(f, rollback_on_failure=False, **archive_kwargs)
+        archive(f, rollback_on_failure=False)
     return path
+
+
+def _newly_inserted_screens(
+    full_plan: _PVPlan, archived: set[str], pvs: list[str], values: list
+) -> list[str]:
+    """Status PVs of inserted screens that have no dataset in the batch."""
+    status = dict(zip(pvs, values))
+    return [
+        status_pv
+        for status_pv, members in full_plan.gated
+        if _is_inserted(status.get(status_pv))
+        and not any(pv in archived for pv, _ in members)
+    ]
 
 
 def _archive_into(
@@ -489,11 +520,19 @@ def _archive_into(
     metadata: dict | None,
     caget_timeout: float,
     rollback_on_failure: bool,
-) -> h5py.Group:
+    full_plan: _PVPlan | None = None,
+    deadline_mono: float | None = None,
+    previous_batch: str | None = None,
+) -> tuple[h5py.Group, bool]:
     """Write one batch under ``root`` and register it in ``root``'s ``@IDs``.
 
     The first row is ``kept_values``; later rows (``n_samples > 1``) re-read
-    ``plan``, which should hold only the kept PVs. With ``rollback_on_failure``, an exception before any row is committed
+    ``plan``, which should hold only the kept PVs, until ``n_samples`` rows
+    or ``deadline_mono``. If a screen in ``full_plan`` without datasets in
+    this batch reads inserted, the batch ends early. Returns the batch and
+    whether that happened.
+
+    With ``rollback_on_failure``, an exception before any row is committed
     deletes the batch and restores ``root``'s attrs, leaving it unchanged.
     """
     had_version = "Data_Standard_Version" in root.attrs
@@ -505,6 +544,7 @@ def _archive_into(
     datasets: dict[str, h5py.Dataset] = {}
     rows_written = 0
     clean_exit = False
+    screen_inserted = False
     try:
         _register_batch(root, batch_id)
         _write_batch_attrs(
@@ -518,6 +558,8 @@ def _archive_into(
             requested_rate_hz=rate_hz,
             duration_s=duration_s,
         )
+        if previous_batch is not None:
+            _update_notes(batch, previous_batch=previous_batch)
         obs = batch.create_group("observables")
         ts_dset = _create_timestamp_dataset(obs, n_samples)
         for (pv, loc), v in zip(kept_pv_loc, kept_values):
@@ -525,7 +567,6 @@ def _archive_into(
 
         kept_pvs = [pv for pv, _ in kept_pv_loc]
         start_mono = time.monotonic()
-        deadline_mono = (start_mono + duration_s) if duration_s is not None else None
         _write_sample(datasets, ts_dset, 0, kept_pvs, kept_values, first_ts)
         rows_written = 1
 
@@ -547,6 +588,17 @@ def _archive_into(
                 if deadline_mono is not None and time.monotonic() >= deadline_mono:
                     break
                 pvs, values = _read(plan, caget_timeout)
+                if full_plan is not None:
+                    inserted = _newly_inserted_screens(full_plan, set(datasets), pvs, values)
+                    if inserted:
+                        logger.info(
+                            "Screens %s inserted; starting a new batch after %s",
+                            inserted,
+                            batch_id,
+                        )
+                        _update_notes(batch, ended_by="screen_inserted")
+                        screen_inserted = True
+                        break
                 _write_sample(datasets, ts_dset, i, pvs, values, _isotime())
                 rows_written = i + 1
                 target += period
@@ -574,7 +626,13 @@ def _archive_into(
             _truncate_to_written(
                 batch, ts_dset, datasets, rows_written, n_samples, clean_exit
             )
-    return batch
+    return batch, screen_inserted
+
+
+def _update_notes(batch: h5py.Group, **entries) -> None:
+    payload = json.loads(batch.attrs["run_information_notes"])
+    payload.update(entries)
+    batch.attrs["run_information_notes"] = json.dumps(payload, default=_json_default)
 
 
 def _truncate_to_written(
@@ -607,8 +665,8 @@ def _truncate_to_written(
     batch.attrs["run_information_notes"] = json.dumps(notes_payload)
     if clean_exit:
         logger.info(
-            "Archive run ended before preallocated count (likely duration "
-            "deadline): wrote %d of %d rows",
+            "Archive batch ended before preallocated count (duration deadline "
+            "or screen inserted): wrote %d of %d rows",
             rows_written,
             requested,
         )
@@ -641,9 +699,10 @@ def _new_snapshot_batch(
     *,
     run_source: str,
     caget_timeout: float,
+    previous_batch: str | None = None,
 ) -> h5py.Group:
     """Write already-read ``values`` as a new one-row batch under ``root``."""
-    return _archive_into(
+    batch, _ = _archive_into(
         root,
         **_split_first_read(pv_loc, values),
         plan=_PVPlan([]),  # single row: never re-read
@@ -656,7 +715,9 @@ def _new_snapshot_batch(
         metadata=None,
         caget_timeout=caget_timeout,
         rollback_on_failure=True,
+        previous_batch=previous_batch,
     )
+    return batch
 
 
 def _append_row(
@@ -761,9 +822,12 @@ def continuous(
 
     Exactly one of ``n_samples`` or ``duration_s`` must be provided.
     ``model_pvs_only`` / ``beampath`` / ``exclude_device_types`` /
-    ``gate_screens`` behave as in :func:`snapshot`. Screen PVs are only
-    archived if the screen is inserted at the first sample; rows taken while
-    it is retracted are NaN.
+    ``gate_screens`` behave as in :func:`snapshot`. Rows taken while a screen
+    is retracted are NaN for its PVs. A screen inserted mid-run without
+    datasets in the current batch ends that batch (``ended_by:
+    "screen_inserted"``) and sampling continues in a new batch of the same
+    file (``previous_batch`` set), within the same ``n_samples`` /
+    ``duration_s`` budget.
     """
     if (n_samples is None) == (duration_s is None):
         raise ValueError("Provide exactly one of n_samples or duration_s.")

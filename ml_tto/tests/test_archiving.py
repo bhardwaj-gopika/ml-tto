@@ -751,6 +751,27 @@ def test_snapshotter_screen_insert_and_retract(snapshotter_mod, tmp_path):
         assert list(obs[SCREEN_STATUS][:]) == [1.0, 0.0]
 
 
+def test_continuous_new_batch_when_screen_inserted(archiver, tmp_path):
+    # status reads: batch 1 rows 0-1 retracted; read 3 sees it inserted and
+    # ends batch 1; batch 2 rows 0-1 inserted
+    _screen_epics([0, 0, 1, 1, 1])
+    out = tmp_path / "stream.h5"
+    archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=4)
+
+    with h5py.File(out, "r") as f:
+        id1, id2 = _ids(f)
+        first, second = f[id1], f[id2]
+        assert list(first.attrs["batch_dims"]) == [2]
+        assert list(second.attrs["batch_dims"]) == [2]
+        assert not SCREEN_PVS & set(first["observables"])
+        assert second["observables"]["OTRS:IN20:571:IMAGE"].shape == (2, 2, 3)
+        n1 = json.loads(first.attrs["run_information_notes"])
+        n2 = json.loads(second.attrs["run_information_notes"])
+        assert n1["ended_by"] == "screen_inserted"
+        assert "ended_by" not in n2
+        assert n2["previous_batch"] == id1
+
+
 def test_continuous_screen_retracted_mid_run(archiver, tmp_path):
     calls = _screen_epics([1, 1, 0])
     out = tmp_path / "stream.h5"
