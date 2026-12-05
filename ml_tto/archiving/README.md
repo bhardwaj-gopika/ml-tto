@@ -116,8 +116,12 @@ are only archived while inserted:
 - A profile monitor without a `target_control` accessor is archived
   ungated (a warning is logged).
 
-`exclude_device_types=["PROF", ...]` drops whole device types from the
-PV list; `gate_screens=False` restores reading every screen PV.
+`gate_screens=False` restores reading every screen PV.
+
+Pass `exclude_device_types=["PROF"]` to `build_pv_list`, `snapshot`,
+`continuous`, or `Snapshotter` to omit devices with those slac-db device
+types. A single type string is also accepted. Matching is case-sensitive,
+and explicitly supplied `extra_pvs` are still included.
 
 With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
 `Snapshotter`), each device is instead resolved with

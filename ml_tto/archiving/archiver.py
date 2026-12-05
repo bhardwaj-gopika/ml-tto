@@ -103,7 +103,11 @@ def _resolve_plan(
     if model_pvs_only:
         from slac_model.live import get_model_pvs
 
-    exclude = list(exclude_device_types)
+    exclude = (
+        [exclude_device_types]
+        if isinstance(exclude_device_types, str)
+        else list(exclude_device_types)
+    )
     seen: dict[str, str] = {}
 
     def claim(pvs: Iterable[str], location: str) -> list[tuple[str, str]]:

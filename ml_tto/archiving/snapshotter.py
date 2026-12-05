@@ -58,6 +58,9 @@ class Snapshotter:
         Archive only the DES PVs ``slac_model`` needs for a LIVE model.
     beampath
         Beam path for klystron beamcodes; defaults to ``beamline.upper()``.
+    exclude_device_types
+        slac-db device type or types to exclude from areas. Explicit
+        ``extra_pvs`` are unaffected.
     single_batch
         Append every snapshot as a row of one batch (default) instead of
         creating a batch per call. Per-call ``notes``/``metadata`` go to
@@ -115,7 +118,11 @@ class Snapshotter:
             beampath = beamline.upper()
         self.beampath = beampath
         self.single_batch = single_batch
-        self.exclude_device_types = list(exclude_device_types)
+        self.exclude_device_types = (
+            [exclude_device_types]
+            if isinstance(exclude_device_types, str)
+            else list(exclude_device_types)
+        )
         self.gate_screens = gate_screens
         self._batch: h5py.Group | None = None
         self._plan: _PVPlan | None = None
