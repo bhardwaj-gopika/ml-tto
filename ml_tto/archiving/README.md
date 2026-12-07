@@ -86,7 +86,9 @@ snap.close()                                     # or use as a context manager
   that drops out is NaN/`""` filled in the current batch. A PV that
   connects without a dataset in the current batch (e.g. it was in
   `missing_pvs`) starts a new batch, whose notes record `previous_batch`.
-  A PV that stays dead costs up to `caget_timeout` on every snapshot.
+  A PV that stays dead costs up to `CAGET_ATTEMPTS` × `caget_timeout`
+  (per `caget_many` call) per snapshot until it is dropped (see *Failed
+  reads*).
 
 ## What gets archived
 
@@ -227,6 +229,26 @@ kwarg.
 - `@bin_size = 1.0`, `@offset = 0.0` for waveform/image PVs — placeholders
   required by the Cropp spec when `num_feature_dims > 0`. Not physical
   calibration.
-- PVs that return None on the first read are dropped (not written) and
-  listed under `run_information_notes.missing_pvs`. Later shape mismatches
-  get NaN-filled with a warning; the loop keeps going.
+- PVs that return None on the first read (after retries, see *Failed
+  reads*) are dropped (not written) and listed under
+  `run_information_notes.missing_pvs`. Later shape mismatches get
+  NaN-filled with a warning; the loop keeps going.
+
+## Failed reads
+
+Each sample's `Timestamp` should match when its values were read, so a
+failed read is retried as a whole rather than patched up PV by PV:
+
+- `caget_many` is called with `timeout` and `connection_timeout` both set
+  to `caget_timeout` (default 1 s).
+- If any PV returns None, the full acquisition (all PVs, including the
+  screen-gated second read) is retried, up to `CAGET_ATTEMPTS` (3)
+  attempts in total, via `tenacity`.
+- The sample's `Timestamp` is taken at the start of the attempt whose
+  values are written.
+- PVs still failing after the last attempt are written as NaN (`""` for
+  strings) and logged as a warning.
+- A PV that fails `DROP_AFTER_FAILURES` (3) acquisitions in a row is
+  dropped with a warning: it is no longer passed to `caget_many` for the
+  rest of the `continuous()` run or `Snapshotter`, so it stops costing
+  retries. Its rows stay NaN; it is not re-tried if it comes back.

@@ -21,6 +21,7 @@ from ml_tto.archiving.archiver import (
     _append_row_notes,
     _batch_pvs,
     _check_root,
+    _DeadPVs,
     _new_snapshot_batch,
     _PVPlan,
     _read,
@@ -86,7 +87,7 @@ class Snapshotter:
         extra_pvs: Iterable[str] = (),
         run_source: str = "LCLS",
         size_warning_bytes: int = DEFAULT_SIZE_WARNING_BYTES,
-        caget_timeout: float = 10.0,
+        caget_timeout: float = 1.0,
         include_inactive: bool = False,
         model_pvs_only: bool = False,
         beampath: str | None = None,
@@ -126,6 +127,7 @@ class Snapshotter:
         self.gate_screens = gate_screens
         self._batch: h5py.Group | None = None
         self._plan: _PVPlan | None = None
+        self._dead = _DeadPVs()
         self._locations: dict[str, str] = {}
         self._size_warned = False
 
@@ -188,14 +190,14 @@ class Snapshotter:
             self._plan = plan
             self._locations = dict(plan.pv_loc())
 
-        pvs, values = _read(self._plan, self.caget_timeout)
+        pvs, values, ts = _read(self._plan, self.caget_timeout, self._dead)
 
         previous = self._batch
         if previous is not None:
             connected = {pv for pv, v in zip(pvs, values) if v is not None}
             new_pvs = sorted(connected - _batch_pvs(previous))
             if not new_pvs:
-                _append_row(previous, pvs, values, notes=notes, metadata=metadata)
+                _append_row(previous, pvs, values, ts, notes=notes, metadata=metadata)
                 return previous
             logger.warning(
                 "PVs %s have no dataset in batch %s; starting a new batch",
@@ -207,6 +209,7 @@ class Snapshotter:
             self._file,
             [(pv, self._locations[pv]) for pv in pvs],
             values,
+            ts,
             run_source=self.run_source,
             caget_timeout=self.caget_timeout,
             previous_batch=None if previous is None else previous.attrs["ID"],

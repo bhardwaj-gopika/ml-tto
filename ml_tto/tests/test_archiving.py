@@ -56,7 +56,11 @@ def _install_fake_slac_model(device_to_model_pvs):
 
 def _install_fake_epics(caget_many_fn):
     module = types.ModuleType("epics")
-    module.caget_many = caget_many_fn
+
+    def caget_many(pvs, timeout=None, connection_timeout=None):
+        return caget_many_fn(pvs, timeout=timeout)
+
+    module.caget_many = caget_many
     sys.modules["epics"] = module
 
 
@@ -608,13 +612,14 @@ def test_snapshotter_single_batch_is_default(snapshotter_mod, tmp_path):
         assert list(f[ids[0]].attrs["batch_dims"]) == [2]
 
 
-def test_snapshotter_new_batch_when_pv_connects(snapshotter_mod, tmp_path):
+def test_snapshotter_new_batch_when_pv_connects(snapshotter_mod, archiver, tmp_path):
     calls = []
 
     def fake_caget(pvs, timeout=None):
         calls.append(pvs)
-        # X:Y:1:Z is down for the first two reads, then connects.
-        return [None if pv == "X:Y:1:Z" and len(calls) <= 2 else 1.0 for pv in pvs]
+        # X:Y:1:Z is down for the first two snapshots (all attempts), then connects.
+        down = len(calls) <= 2 * archiver.CAGET_ATTEMPTS
+        return [None if pv == "X:Y:1:Z" and down else 1.0 for pv in pvs]
 
     _install_fake_epics(fake_caget)
 
@@ -862,3 +867,141 @@ def test_continuous_screen_retracted_mid_run(archiver, tmp_path):
         assert image.shape == (3, 2, 3)
         assert not np.isnan(image[:2]).any()
         assert np.isnan(image[2]).all()
+
+
+def test_read_retries_full_acquisition(archiver, tmp_path):
+    calls = []
+    attempt_started = []
+
+    def fake_caget(pvs, timeout=None):
+        attempt_started.append(datetime.now().astimezone())
+        calls.append(list(pvs))
+        # BCTRL is down for the first two attempts.
+        return [None if pv.endswith("BCTRL") and len(calls) < 3 else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+    out = tmp_path / "snap.h5"
+    archiver.snapshot(["GUNB"], path=out)
+
+    assert len(calls) == 3
+    assert calls[0] == calls[1] == calls[2]  # every attempt re-reads all PVs
+    with h5py.File(out, "r") as f:
+        batch = f[_ids(f)[0]]
+        obs = batch["observables"]
+        assert obs["SOLN:IN20:121:BCTRL"][0] == 1.0
+        assert "missing_pvs" not in json.loads(batch.attrs["run_information_notes"])
+        ts = datetime.fromisoformat(obs["Timestamp"][0].decode())
+        # stamped at the attempt the values came from, not the first one
+        assert attempt_started[1] < ts <= attempt_started[2]
+
+
+def test_read_writes_nan_and_warns_after_attempts(archiver, tmp_path, caplog):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(pvs)
+        # BCTRL drops out after the first row.
+        return [None if len(calls) > 1 and pv.endswith("BCTRL") else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+    out = tmp_path / "stream.h5"
+    with caplog.at_level("WARNING", logger="ml_tto.archiving.archiver"):
+        archiver.continuous("GUNB", path=out, rate_hz=1000.0, n_samples=3)
+
+    assert len(calls) == 1 + 2 * archiver.CAGET_ATTEMPTS
+    failed = [r for r in caplog.records if "failed after" in r.getMessage()]
+    assert len(failed) == 2
+    assert "SOLN:IN20:121:BCTRL" in failed[0].getMessage()
+    with h5py.File(out, "r") as f:
+        obs = f[_ids(f)[0]]["observables"]
+        bctrl = obs["SOLN:IN20:121:BCTRL"][:]
+        assert bctrl[0] == 1.0 and np.isnan(bctrl[1:]).all()
+        assert (obs["SOLN:IN20:121:BACT"][:] == 1.0).all()
+
+
+def test_caget_timeout_is_also_connection_timeout(archiver, tmp_path):
+    seen = []
+    module = types.ModuleType("epics")
+
+    def caget_many(pvs, timeout=None, connection_timeout=None):
+        seen.append((timeout, connection_timeout))
+        return [1.0] * len(pvs)
+
+    module.caget_many = caget_many
+    sys.modules["epics"] = module
+
+    archiver.snapshot(["GUNB"], path=tmp_path / "a.h5")
+    archiver.snapshot(["GUNB"], path=tmp_path / "b.h5", caget_timeout=0.5)
+    assert seen == [(1.0, 1.0), (0.5, 0.5)]
+
+
+def test_snapshotter_stops_reading_dead_pv(snapshotter_mod, archiver, tmp_path, caplog):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(list(pvs))
+        return [None if pv.endswith("BCTRL") else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+    n = archiver.DROP_AFTER_FAILURES
+    out = tmp_path / "archive.h5"
+    with caplog.at_level("WARNING", logger="ml_tto.archiving.archiver"):
+        with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+            for _ in range(n + 2):
+                s.take_snapshot()
+
+    # every attempt of the first n snapshots, then one clean read per snapshot
+    assert len(calls) == n * archiver.CAGET_ATTEMPTS + 2
+    assert all("SOLN:IN20:121:BCTRL" in pvs for pvs in calls[: n * archiver.CAGET_ATTEMPTS])
+    assert not any("BCTRL" in pv for pvs in calls[n * archiver.CAGET_ATTEMPTS :] for pv in pvs)
+    dropped = [r for r in caplog.records if "no longer reading" in r.getMessage()]
+    assert len(dropped) == 1 and "SOLN:IN20:121:BCTRL" in dropped[0].getMessage()
+    with h5py.File(out, "r") as f:
+        obs = f[_ids(f)[0]]["observables"]
+        assert obs["Timestamp"].shape == (n + 2,)
+        assert "SOLN:IN20:121:BCTRL" not in obs  # missing on the first read
+        assert (obs["SOLN:IN20:121:BACT"][:] == 1.0).all()
+
+
+def test_continuous_stops_reading_pv_that_drops_out(archiver, tmp_path):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(list(pvs))
+        return [None if len(calls) > 1 and pv.endswith("BCTRL") else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+    n = archiver.DROP_AFTER_FAILURES
+    out = tmp_path / "stream.h5"
+    archiver.continuous("GUNB", path=out, rate_hz=1000.0, n_samples=n + 3)
+
+    assert len(calls) == 1 + n * archiver.CAGET_ATTEMPTS + 2
+    with h5py.File(out, "r") as f:
+        bctrl = f[_ids(f)[0]]["observables"]["SOLN:IN20:121:BCTRL"][:]
+        assert bctrl[0] == 1.0 and np.isnan(bctrl[1:]).all()
+
+
+def test_dead_pv_streak_resets_on_success(archiver):
+    dead = archiver._DeadPVs()
+    for v in [None] * (archiver.DROP_AFTER_FAILURES - 1) + [1.0] + [None] * (
+        archiver.DROP_AFTER_FAILURES - 1
+    ):
+        dead.update(["A"], [v])
+    assert not dead.dropped
+    dead.update(["A"], [None])
+    assert dead.dropped == {"A"}
+
+
+def test_continuous_inserted_screen_with_dead_pvs_stops_new_batches(archiver, tmp_path):
+    def fake_caget(pvs, timeout=None):
+        return [1 if pv == SCREEN_STATUS else None if pv in SCREEN_PVS else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+    out = tmp_path / "stream.h5"
+    archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=10)
+
+    with h5py.File(out, "r") as f:
+        dims = [int(f[i].attrs["batch_dims"][0]) for i in _ids(f)]
+    # one 1-row batch per failed attempt to archive the screen, until dropped
+    n = archiver.DROP_AFTER_FAILURES
+    assert dims == [1] * (n - 1) + [10 - (n - 1)]

@@ -32,8 +32,14 @@ from typing import Iterable, Union
 
 import h5py
 import numpy as np
+from tenacity import Retrying, retry_if_result, stop_after_attempt
 
 _DATA_STANDARD_VERSION = "0.1.2"
+
+# Attempts per acquisition before failed PVs are archived as NaN.
+CAGET_ATTEMPTS = 3
+# Consecutive failed acquisitions after which a PV is no longer read.
+DROP_AFTER_FAILURES = 3
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +84,40 @@ class _PVPlan:
         return _PVPlan(
             [p for p in self.always if p[0] in keep], [(s, m) for s, m in gated if m]
         )
+
+    def without(self, drop: set[str]) -> _PVPlan:
+        """Plan without the PVs in ``drop``."""
+        return self.restrict({pv for pv, _ in self.pv_loc()} - drop)
+
+
+class _DeadPVs:
+    """PVs dropped after failing :data:`DROP_AFTER_FAILURES` acquisitions in a row.
+
+    Dropped PVs are no longer read for the rest of the run, so they stop
+    costing retries; their rows are left NaN.
+    """
+
+    def __init__(self):
+        self._streak: dict[str, int] = {}
+        self.dropped: set[str] = set()
+
+    def update(self, pvs: list[str], values: list) -> None:
+        newly = []
+        for pv, v in zip(pvs, values):
+            if v is not None:
+                self._streak.pop(pv, None)
+                continue
+            self._streak[pv] = self._streak.get(pv, 0) + 1
+            if self._streak[pv] >= DROP_AFTER_FAILURES:
+                newly.append(pv)
+        if newly:
+            self.dropped.update(newly)
+            logger.warning(
+                "%d PV(s) failed %d acquisitions in a row; no longer reading: %s",
+                len(newly),
+                DROP_AFTER_FAILURES,
+                newly,
+            )
 
 
 def _resolve_plan(
@@ -383,16 +423,19 @@ def _is_inserted(status) -> bool:
         return False
 
 
-def _read(plan: _PVPlan, timeout: float) -> tuple[list[str], list]:
-    """Read ``plan.always``, then the gated PVs of inserted screens.
-
-    Returns the PVs actually read and their values; gated PVs of retracted
-    screens are left out.
-    """
+def _caget(pvs: list[str], timeout: float) -> list:
     from epics import caget_many
 
+    if not pvs:
+        return []
+    return list(caget_many(pvs, timeout=timeout, connection_timeout=timeout))
+
+
+def _read_once(plan: _PVPlan, timeout: float) -> tuple[list[str], list, str]:
+    """One acquisition: ``plan.always``, then the gated PVs of inserted screens."""
+    ts = _isotime()
     pvs = [pv for pv, _ in plan.always]
-    values = list(caget_many(pvs, timeout=timeout)) if pvs else []
+    values = _caget(pvs, timeout)
     status = dict(zip(pvs, values))
     inserted = [
         pv
@@ -402,8 +445,39 @@ def _read(plan: _PVPlan, timeout: float) -> tuple[list[str], list]:
     ]
     if inserted:
         pvs = pvs + inserted
-        values = values + list(caget_many(inserted, timeout=timeout))
-    return pvs, values
+        values = values + _caget(inserted, timeout)
+    return pvs, values, ts
+
+
+def _read(
+    plan: _PVPlan, timeout: float, dead: _DeadPVs | None = None
+) -> tuple[list[str], list, str]:
+    """Acquire ``plan``, retrying the full acquisition while any PV fails.
+
+    Returns the PVs actually read (gated PVs of retracted screens and PVs
+    in ``dead.dropped`` are left out), their values, and the timestamp taken
+    at the start of the attempt the values come from. PVs still failing
+    after :data:`CAGET_ATTEMPTS` attempts are returned as ``None`` (archived
+    as NaN) with a warning, and counted towards ``dead``.
+    """
+    if dead is not None and dead.dropped:
+        plan = plan.without(dead.dropped)
+    pvs, values, ts = Retrying(
+        stop=stop_after_attempt(CAGET_ATTEMPTS),
+        retry=retry_if_result(lambda r: any(v is None for v in r[1])),
+        retry_error_callback=lambda state: state.outcome.result(),
+    )(_read_once, plan, timeout)
+    failed = [pv for pv, v in zip(pvs, values) if v is None]
+    if failed:
+        logger.warning(
+            "%d PV(s) failed after %d attempts; archiving as NaN: %s",
+            len(failed),
+            CAGET_ATTEMPTS,
+            failed,
+        )
+    if dead is not None:
+        dead.update(pvs, values)
+    return pvs, values, ts
 
 
 def _split_first_read(pv_loc: list[tuple[str, str]], values: list) -> dict:
@@ -458,15 +532,17 @@ def _run(
         remaining = n_samples
         previous_batch = None
         first = None
+        dead = _DeadPVs()
         while True:
-            pvs, first_values = _read(plan, caget_timeout)
+            pvs, first_values, first_ts = _read(plan, caget_timeout, dead)
             split = _split_first_read([(pv, locations[pv]) for pv in pvs], first_values)
             batch, screen_inserted = _archive_into(
                 root,
                 **split,
                 plan=plan.restrict({pv for pv, _ in split["kept_pv_loc"]}),
                 full_plan=plan,
-                first_ts=_isotime(),
+                dead=dead,
+                first_ts=first_ts,
                 n_samples=remaining,
                 rate_hz=rate_hz,
                 duration_s=duration_s,
@@ -525,6 +601,7 @@ def _archive_into(
     caget_timeout: float,
     rollback_on_failure: bool,
     full_plan: _PVPlan | None = None,
+    dead: _DeadPVs | None = None,
     deadline_mono: float | None = None,
     previous_batch: str | None = None,
 ) -> tuple[h5py.Group, bool]:
@@ -532,8 +609,9 @@ def _archive_into(
 
     The first row is ``kept_values``; later rows (``n_samples > 1``) re-read
     ``plan``, which should hold only the kept PVs, until ``n_samples`` rows
-    or ``deadline_mono``. If a screen in ``full_plan`` without datasets in
-    this batch reads inserted, the batch ends early. Returns the batch and
+    or ``deadline_mono``, skipping PVs in ``dead.dropped``. If a screen in
+    ``full_plan`` with PVs not yet dropped but without datasets in this
+    batch reads inserted, the batch ends early. Returns the batch and
     whether that happened.
 
     With ``rollback_on_failure``, an exception before any row is committed
@@ -591,9 +669,10 @@ def _archive_into(
                     )
                 if deadline_mono is not None and time.monotonic() >= deadline_mono:
                     break
-                pvs, values = _read(plan, caget_timeout)
+                pvs, values, ts = _read(plan, caget_timeout, dead)
                 if full_plan is not None:
-                    inserted = _newly_inserted_screens(full_plan, set(datasets), pvs, values)
+                    live_plan = full_plan if dead is None else full_plan.without(dead.dropped)
+                    inserted = _newly_inserted_screens(live_plan, set(datasets), pvs, values)
                     if inserted:
                         logger.info(
                             "Screens %s inserted; starting a new batch after %s",
@@ -603,7 +682,7 @@ def _archive_into(
                         _update_notes(batch, ended_by="screen_inserted")
                         screen_inserted = True
                         break
-                _write_sample(datasets, ts_dset, i, pvs, values, _isotime())
+                _write_sample(datasets, ts_dset, i, pvs, values, ts)
                 rows_written = i + 1
                 target += period
 
@@ -700,17 +779,18 @@ def _new_snapshot_batch(
     root: h5py.Group,
     pv_loc: list[tuple[str, str]],
     values: list,
+    ts: str,
     *,
     run_source: str,
     caget_timeout: float,
     previous_batch: str | None = None,
 ) -> h5py.Group:
-    """Write already-read ``values`` as a new one-row batch under ``root``."""
+    """Write ``values``, read at ``ts``, as a new one-row batch under ``root``."""
     batch, _ = _archive_into(
         root,
         **_split_first_read(pv_loc, values),
         plan=_PVPlan([]),  # single row: never re-read
-        first_ts=_isotime(),
+        first_ts=ts,
         n_samples=1,
         rate_hz=None,
         duration_s=None,
@@ -725,9 +805,15 @@ def _new_snapshot_batch(
 
 
 def _append_row(
-    batch: h5py.Group, pvs: list[str], values: list, *, notes: str, metadata: dict | None
+    batch: h5py.Group,
+    pvs: list[str],
+    values: list,
+    ts: str,
+    *,
+    notes: str,
+    metadata: dict | None,
 ) -> None:
-    """Append already-read ``values`` as a new row of ``batch``.
+    """Append ``values``, read at ``ts``, as a new row of ``batch``.
 
     PVs without a dataset in ``batch`` are ignored; failed reads are
     NaN/``""`` filled as in :func:`continuous`.
@@ -736,7 +822,7 @@ def _append_row(
     ts_dset = obs["Timestamp"]
     datasets = {name: d for name, d in obs.items() if name != "Timestamp"}
     i = ts_dset.shape[0]
-    _write_sample(datasets, ts_dset, i, pvs, values, _isotime())
+    _write_sample(datasets, ts_dset, i, pvs, values, ts)
     batch.attrs["batch_dims"] = np.array([i + 1], dtype=np.int64)
     _append_row_notes(batch, notes, metadata)
 
@@ -750,7 +836,7 @@ def snapshot(
     run_source: str = "LCLS",
     notes: str = "",
     metadata: dict | None = None,
-    caget_timeout: float = 10.0,
+    caget_timeout: float = 1.0,
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
@@ -811,7 +897,7 @@ def continuous(
     run_source: str = "LCLS",
     notes: str = "",
     metadata: dict | None = None,
-    caget_timeout: float = 5.0,
+    caget_timeout: float = 1.0,
     include_inactive: bool = False,
     model_pvs_only: bool = False,
     beampath: str | None = None,
