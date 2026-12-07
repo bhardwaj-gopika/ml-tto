@@ -992,16 +992,116 @@ def test_dead_pv_streak_resets_on_success(archiver):
     assert dead.dropped == {"A"}
 
 
-def test_continuous_inserted_screen_with_dead_pvs_stops_new_batches(archiver, tmp_path):
+def _dead_screen_epics(status_by_read):
+    """Fake caget_many: screen status per status read; gated screen PVs never connect."""
+    calls = []
+
     def fake_caget(pvs, timeout=None):
-        return [1 if pv == SCREEN_STATUS else None if pv in SCREEN_PVS else 1.0 for pv in pvs]
+        calls.append(list(pvs))
+        out = []
+        for pv in pvs:
+            if pv == SCREEN_STATUS:
+                n = sum(p == SCREEN_STATUS for c in calls for p in c)
+                out.append(status_by_read[n - 1])
+            else:
+                out.append(None if pv in SCREEN_PVS else 1.0)
+        return out
 
     _install_fake_epics(fake_caget)
+    return calls
+
+
+def test_continuous_inserted_screen_with_dead_pvs_does_not_roll_over(archiver, tmp_path):
+    calls = _dead_screen_epics([1] * 100)
+    out = tmp_path / "stream.h5"
+    archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=10)
+
+    with h5py.File(out, "r") as f:
+        (batch_id,) = _ids(f)
+        batch = f[batch_id]
+        assert list(batch.attrs["batch_dims"]) == [10]
+        notes = json.loads(batch.attrs["run_information_notes"])
+        assert SCREEN_PVS <= set(notes["missing_pvs"])
+        assert "ended_by" not in notes
+    # gated PVs only attempted on the first read (all attempts), not retried per row
+    assert sum(bool(SCREEN_PVS & set(c)) for c in calls) == archiver.CAGET_ATTEMPTS
+
+
+def test_continuous_reinserted_screen_with_dead_pvs_rolls_over_once(archiver, tmp_path):
+    a = archiver.CAGET_ATTEMPTS
+    # in on the first read (all attempts), retracted for a row, then in again
+    calls = _dead_screen_epics([1] * a + [0] + [1] * 100)
     out = tmp_path / "stream.h5"
     archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=10)
 
     with h5py.File(out, "r") as f:
         dims = [int(f[i].attrs["batch_dims"][0]) for i in _ids(f)]
-    # one 1-row batch per failed attempt to archive the screen, until dropped
-    n = archiver.DROP_AFTER_FAILURES
-    assert dims == [1] * (n - 1) + [10 - (n - 1)]
+    assert dims == [2, 8]
+    assert sum(bool(SCREEN_PVS & set(c)) for c in calls) == 2 * a
+
+
+def _raise_on_read(pvs, timeout=None):
+    raise OSError("CA unavailable")
+
+
+@pytest.mark.parametrize("method", ["snapshot", "continuous"])
+@pytest.mark.parametrize(
+    "caget, error",
+    [
+        (lambda pvs, timeout=None: [None] * len(pvs), RuntimeError),
+        (_raise_on_read, OSError),
+    ],
+)
+def test_failed_first_read_leaves_existing_file(archiver, tmp_path, method, caget, error):
+    out = tmp_path / "existing.h5"
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+    archiver.snapshot(["GUNB"], path=out)
+    before = out.read_bytes()
+
+    _install_fake_epics(caget)
+    with pytest.raises(error):
+        if method == "snapshot":
+            archiver.snapshot(["GUNB"], path=out)
+        else:
+            archiver.continuous(["GUNB"], path=out, rate_hz=1000.0, n_samples=2)
+    assert out.read_bytes() == before
+
+
+def test_continuous_polls_status_pv_missing_on_first_read(archiver, tmp_path):
+    # status: down for every attempt of the first read, then retracted, then inserted
+    status = [None] * archiver.CAGET_ATTEMPTS + [0, 1, 1, 1]
+    calls = _screen_epics(status)
+    out = tmp_path / "stream.h5"
+    archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=4)
+
+    with h5py.File(out, "r") as f:
+        id1, id2 = _ids(f)
+        first, second = f[id1], f[id2]
+        n1 = json.loads(first.attrs["run_information_notes"])
+        assert SCREEN_STATUS in n1["missing_pvs"]
+        assert n1["ended_by"] == "screen_inserted"
+        assert list(first.attrs["batch_dims"]) == [2]
+        assert SCREEN_STATUS not in first["observables"]
+        obs = second["observables"]
+        assert SCREEN_PVS <= set(obs)
+        assert list(obs[SCREEN_STATUS][:]) == [1.0, 1.0]
+    assert SCREEN_PVS & _read_pvs(calls)
+
+
+def test_continuous_keeps_sample_that_detected_insertion(archiver, tmp_path):
+    calls = _screen_epics([0, 1, 0])
+    out = tmp_path / "stream.h5"
+    archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=2)
+
+    # status read twice; the detecting sample is not replaced by a third read
+    assert sum(SCREEN_STATUS in c for c in calls) == 2
+    assert set(calls[-1]) == SCREEN_PVS  # then only the newly enabled PVs
+    with h5py.File(out, "r") as f:
+        id1, id2 = _ids(f)
+        first, second = f[id1]["observables"], f[id2]["observables"]
+        assert list(first[SCREEN_STATUS][:]) == [0.0]
+        assert list(second[SCREEN_STATUS][:]) == [1.0]
+        np.testing.assert_array_equal(second["OTRS:IN20:571:IMAGE"][0], np.ones((2, 3)))
+        # the carried row keeps the timestamp of the read that detected insertion
+        assert second["Timestamp"][0] > first["Timestamp"][0]
+        assert "missing_pvs" not in json.loads(f[id2].attrs["run_information_notes"])

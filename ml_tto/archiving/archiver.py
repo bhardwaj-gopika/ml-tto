@@ -15,6 +15,22 @@ use EPICS monitors for that. Achieved rate is written to
 
 Units note: ``@units`` is written as ``""`` because slac_db accessor rows
 do not expose units uniformly. Post-process the file if units are needed.
+
+How it works:
+
+1. :func:`_resolve_plan` turns areas + extras into a :class:`_PVPlan`: PVs
+   read on every sample (``always``) and, per screen, PVs read only while
+   that screen is inserted (``gated``).
+2. :func:`_read` performs one acquisition of a plan (status PVs first, then
+   the gated PVs of inserted screens), retrying the whole acquisition while
+   any PV fails and timestamping it. :class:`_DeadPVs` stops reading PVs
+   that keep failing.
+3. :func:`_run` does the first read, then :func:`_archive_into` writes it
+   as row 0 of a batch (one HDF5 group) and samples further rows. PVs
+   missing on row 0 get no dataset in that batch.
+4. In :func:`continuous`, a screen inserted mid-batch has no datasets yet,
+   so the batch ends and the sample that saw the insertion starts a new
+   batch (see :func:`_newly_inserted_screens`).
 """
 
 from __future__ import annotations
@@ -58,6 +74,9 @@ def _as_area_list(areas: Union[str, Iterable[str]]) -> list[str]:
     return list(areas)
 
 
+# slac-db device type of screens (profile monitors), the accessor holding a
+# screen's insertion state (e.g. ``OTRS:IN20:571:PNEUMATIC``), and the value
+# it reads when the screen is in.
 PROFILE_MONITOR_TYPE = "PROF"
 SCREEN_STATUS_ACCESSOR = "target_control"
 SCREEN_INSERTED = 1
@@ -76,10 +95,15 @@ class _PVPlan:
     gated: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
 
     def pv_loc(self) -> list[tuple[str, str]]:
+        """Every ``(pv, location)`` in the plan, gated ones included."""
         return self.always + [p for _, members in self.gated for p in members]
 
     def restrict(self, keep: set[str]) -> _PVPlan:
-        """Plan limited to the PVs in ``keep``."""
+        """Plan limited to the PVs in ``keep``.
+
+        Screens left with no gated PVs are removed; status PVs stay in
+        ``always`` only if they are in ``keep``.
+        """
         gated = [(s, [p for p in m if p[0] in keep]) for s, m in self.gated]
         return _PVPlan(
             [p for p in self.always if p[0] in keep], [(s, m) for s, m in gated if m]
@@ -98,10 +122,13 @@ class _DeadPVs:
     """
 
     def __init__(self):
+        # PV -> number of consecutive acquisitions it failed (after retries)
         self._streak: dict[str, int] = {}
         self.dropped: set[str] = set()
 
     def update(self, pvs: list[str], values: list) -> None:
+        """Record one acquisition: a success resets a PV's streak, a failure
+        (``None``) extends it, and a long enough streak drops the PV."""
         newly = []
         for pv, v in zip(pvs, values):
             if v is not None:
@@ -151,6 +178,7 @@ def _resolve_plan(
     seen: dict[str, str] = {}
 
     def claim(pvs: Iterable[str], location: str) -> list[tuple[str, str]]:
+        """``(pv, location)`` for the PVs not claimed yet, marking them claimed."""
         new = []
         for pv in pvs:
             if pv not in seen:
@@ -184,6 +212,8 @@ def _resolve_plan(
                 always += claim(get_model_pvs([device], beampath=beampath), area)
                 continue
             accessors = _sdb.get_all_accessors(device)
+            # Only screens with a status PV can be gated; everything else
+            # (including screens without one) is read on every sample.
             status_pv = accessors.get(SCREEN_STATUS_ACCESSOR) if device in screens else None
             if status_pv is None:
                 if device in screens:
@@ -194,6 +224,7 @@ def _resolve_plan(
                     )
                 always += claim(accessors.values(), area)
                 continue
+            # The status PV is always read (it decides whether the rest are).
             always += claim([status_pv], area)
             members = claim([pv for pv in accessors.values() if pv != status_pv], area)
             if members:
@@ -267,6 +298,8 @@ def _decode(s) -> str:
 
 
 def _check_root(root: h5py.Group) -> None:
+    """Fail early if batches can't be appended to ``root`` (read-only file,
+    or a different data-standard version)."""
     if root.file.mode == "r":
         raise ValueError("Target group's file is open read-only.")
     existing = root.attrs.get("Data_Standard_Version")
@@ -278,6 +311,7 @@ def _check_root(root: h5py.Group) -> None:
 
 
 def _root_ids(root: h5py.Group) -> list[str]:
+    """Batch IDs listed in ``root``'s ``@IDs`` (the spec's batch index)."""
     raw = root.attrs.get("IDs")
     if raw is None:
         return []
@@ -285,6 +319,7 @@ def _root_ids(root: h5py.Group) -> list[str]:
 
 
 def _register_batch(root: h5py.Group, batch_id: str) -> None:
+    """Append ``batch_id`` to ``root``'s ``@IDs`` and stamp the spec version."""
     root.attrs["Data_Standard_Version"] = _DATA_STANDARD_VERSION
     root.attrs["IDs"] = np.array(
         _root_ids(root) + [batch_id], dtype=h5py.string_dtype("utf-8")
@@ -292,6 +327,7 @@ def _register_batch(root: h5py.Group, batch_id: str) -> None:
 
 
 def _restore_root(root: h5py.Group, had_version: bool, prior_ids: list[str] | None) -> None:
+    """Undo :func:`_register_batch` (used when a batch is rolled back)."""
     if prior_ids is None:
         root.attrs.pop("IDs", None)
     else:
@@ -311,6 +347,8 @@ def _write_batch_attrs(
     requested_rate_hz: float | None,
     duration_s: float | None,
 ) -> None:
+    """Write the spec's batch attributes; free-form run details (notes,
+    metadata, missing PVs, rates) go as JSON in ``@run_information_notes``."""
     batch.attrs["Data_Standard_Version"] = _DATA_STANDARD_VERSION
     batch.attrs["ID"] = batch_id
     batch.attrs["batch_dims"] = np.array([n_samples], dtype=np.int64)
@@ -336,6 +374,12 @@ def _create_pv_dataset(
     n_samples: int,
     first_value,
 ) -> h5py.Dataset:
+    """Create the ``(n_samples, *sample_shape)`` dataset for ``pv``.
+
+    dtype and per-sample shape come from ``first_value`` (strings -> UTF-8,
+    everything else -> float64; waveforms/images keep their shape). The
+    first dimension can grow if more rows are written than preallocated.
+    """
     if _is_string_value(first_value):
         sample_shape: tuple[int, ...] = ()
         dtype = h5py.string_dtype("utf-8")
@@ -384,6 +428,12 @@ def _write_sample(
     values: list,
     ts: str,
 ) -> None:
+    """Write row ``i``: ``ts`` plus each PV's value into its dataset.
+
+    PVs without a dataset are ignored. Failed reads (``None``) leave
+    numeric rows at NaN and string rows empty; a value whose shape doesn't
+    match the dataset is written as NaN with a warning.
+    """
     if i >= ts_dset.shape[0]:
         ts_dset.resize((i + 1,))
         for d in datasets.values():
@@ -417,6 +467,7 @@ def _write_sample(
 
 
 def _is_inserted(status) -> bool:
+    """Whether a status PV value means inserted; failed reads mean not inserted."""
     try:
         return float(status) == SCREEN_INSERTED
     except (TypeError, ValueError):
@@ -424,6 +475,9 @@ def _is_inserted(status) -> bool:
 
 
 def _caget(pvs: list[str], timeout: float) -> list:
+    """``caget_many`` with ``timeout`` for both connecting and reading
+    (pyepics would otherwise wait its 5 s default for a PV to connect).
+    Failed PVs come back as ``None``."""
     from epics import caget_many
 
     if not pvs:
@@ -432,10 +486,16 @@ def _caget(pvs: list[str], timeout: float) -> list:
 
 
 def _read_once(plan: _PVPlan, timeout: float) -> tuple[list[str], list, str]:
-    """One acquisition: ``plan.always``, then the gated PVs of inserted screens."""
+    """One acquisition: ``plan.always``, then the gated PVs of inserted screens.
+
+    The timestamp is taken just before reading, so it marks when this
+    acquisition's values were read.
+    """
     ts = _isotime()
     pvs = [pv for pv, _ in plan.always]
     values = _caget(pvs, timeout)
+    # Screen status PVs are in ``always``; their values decide which gated
+    # PVs to read in a second call.
     status = dict(zip(pvs, values))
     inserted = [
         pv
@@ -462,6 +522,9 @@ def _read(
     """
     if dead is not None and dead.dropped:
         plan = plan.without(dead.dropped)
+    # Retry the whole acquisition (not just the failed PVs) so all values
+    # share one timestamp. When attempts run out, keep the last result
+    # instead of raising.
     pvs, values, ts = Retrying(
         stop=stop_after_attempt(CAGET_ATTEMPTS),
         retry=retry_if_result(lambda r: any(v is None for v in r[1])),
@@ -481,7 +544,12 @@ def _read(
 
 
 def _split_first_read(pv_loc: list[tuple[str, str]], values: list) -> dict:
-    """Drop PVs that returned None; they go to ``missing`` instead."""
+    """Split a batch's first read into the PVs that get datasets and the rest.
+
+    PVs that returned None go to ``missing`` (no dataset: their shape and
+    dtype are unknown). The result is passed straight to
+    :func:`_archive_into` as keyword arguments.
+    """
     kept_pv_loc = [(pv, loc) for (pv, loc), v in zip(pv_loc, values) if v is not None]
     if not kept_pv_loc:
         raise RuntimeError("All PVs returned None on first read; nothing to archive.")
@@ -511,6 +579,14 @@ def _run(
     exclude_device_types: Iterable[str],
     gate_screens: bool,
 ) -> Union[Path, h5py.Group]:
+    """Shared engine of :func:`snapshot` and :func:`continuous`.
+
+    Resolves the plan, does the first read, then writes ``n_samples`` rows
+    (or until ``duration_s``) as one or more batches: into a new file at
+    ``path`` (returns the path) or appended to ``container`` (returns the
+    first new batch). A screen inserted mid-run splits the rows across
+    batches; the batches together hold ``n_samples`` rows.
+    """
     if container is not None:
         _check_root(container)
     plan = _resolve_plan(
@@ -525,21 +601,54 @@ def _run(
     if not plan.always:
         raise ValueError("No PVs resolved for the requested areas / extras.")
     deadline_mono = time.monotonic() + duration_s if duration_s is not None else None
+    locations = dict(plan.pv_loc())
+    # Polled even if missing on a batch's first read, so a screen that comes
+    # back and is inserted still starts a new batch.
+    status_pvs = {status_pv for status_pv, _ in plan.gated}
+    dead = _DeadPVs()
+
+    def first_read() -> tuple[dict, str]:
+        """Read the full plan for the first batch's row 0."""
+        pvs, values, ts = _read(plan, caget_timeout, dead)
+        return _split_first_read([(pv, locations[pv]) for pv in pvs], values), ts
+
+    def carry_over(detected: _Detected, missing: list[str]) -> tuple[dict, str]:
+        """First row of the next batch: the sample that detected the insertion,
+        plus the inserted screens' PVs, read now."""
+        live = plan.without(dead.dropped)
+        # The detecting sample only read the old batch's PVs; read the newly
+        # inserted screens' gated PVs now and append them to it.
+        enabled = _PVPlan(
+            [p for s, members in live.gated if s in detected.inserted for p in members]
+        )
+        new_pvs, new_values, _ = _read(enabled, caget_timeout, dead)
+        pvs = detected.pvs + new_pvs
+        split = _split_first_read(
+            [(pv, locations[pv]) for pv in pvs], detected.values + new_values
+        )
+        # PVs missing from the last batch are not read in this one either.
+        read = set(pvs)
+        split["missing"] = [pv for pv in missing if pv not in read] + split["missing"]
+        return split, detected.ts
+
+    # Read and validate before opening the destination, so a failed first
+    # read leaves an existing file at ``path`` untouched.
+    initial = first_read()
 
     def archive(root: h5py.Group, rollback_on_failure: bool) -> h5py.Group:
         """Write batches until done; a screen inserted mid-run starts a new one."""
-        locations = dict(plan.pv_loc())
         remaining = n_samples
         previous_batch = None
         first = None
-        dead = _DeadPVs()
+        split, first_ts = initial
+        # One iteration per batch: each ends when the rows run out, the
+        # deadline passes, or a screen is newly inserted.
         while True:
-            pvs, first_values, first_ts = _read(plan, caget_timeout, dead)
-            split = _split_first_read([(pv, locations[pv]) for pv in pvs], first_values)
-            batch, screen_inserted = _archive_into(
+            batch, detected = _archive_into(
                 root,
                 **split,
-                plan=plan.restrict({pv for pv, _ in split["kept_pv_loc"]}),
+                # later rows read only PVs that got a dataset, plus status PVs
+                plan=plan.restrict({pv for pv, _ in split["kept_pv_loc"]} | status_pvs),
                 full_plan=plan,
                 dead=dead,
                 first_ts=first_ts,
@@ -556,11 +665,10 @@ def _run(
             )
             first = first if first is not None else batch
             remaining -= int(batch.attrs["batch_dims"][0])
-            if not screen_inserted or remaining <= 0:
-                return first
-            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            if detected is None or remaining <= 0:
                 return first
             previous_batch = _decode(batch.attrs["ID"])
+            split, first_ts = carry_over(detected, split["missing"])
 
     if container is not None:
         return archive(container, rollback_on_failure=True)
@@ -571,17 +679,49 @@ def _run(
     return path
 
 
-def _newly_inserted_screens(
-    full_plan: _PVPlan, archived: set[str], pvs: list[str], values: list
-) -> list[str]:
-    """Status PVs of inserted screens that have no dataset in the batch."""
+@dataclass
+class _Detected:
+    """Sample (not yet written) that saw screens ``inserted`` mid-batch."""
+
+    pvs: list[str]
+    values: list
+    ts: str
+    inserted: set[str]
+
+
+def _inserted_screens(plan: _PVPlan, pvs: list[str], values: list) -> set[str]:
+    """Status PVs of ``plan``'s screens that read inserted in ``values``."""
     status = dict(zip(pvs, values))
-    return [
-        status_pv
-        for status_pv, members in full_plan.gated
-        if _is_inserted(status.get(status_pv))
-        and not any(pv in archived for pv, _ in members)
-    ]
+    return {s for s, _ in plan.gated if _is_inserted(status.get(s))}
+
+
+def _newly_inserted_screens(
+    full_plan: _PVPlan,
+    attempted: set[str],
+    archived: set[str],
+    pvs: list[str],
+    values: list,
+) -> list[str]:
+    """Status PVs of screens inserted since their gated PVs were last attempted.
+
+    ``attempted`` holds the screens whose gated PVs were already read during
+    their current insertion (and all failed, if they have no dataset); they
+    don't count as new. It is updated in place: a screen reading retracted
+    leaves it, so its next insertion is new; an unreadable status changes
+    nothing.
+    """
+    status = dict(zip(pvs, values))
+    new = []
+    for status_pv, members in full_plan.gated:
+        value = status.get(status_pv)
+        if value is None:  # status unreadable: no information
+            continue
+        if not _is_inserted(value):
+            attempted.discard(status_pv)
+        # New only if this batch has neither read nor archived its PVs.
+        elif status_pv not in attempted and not any(pv in archived for pv, _ in members):
+            new.append(status_pv)
+    return new
 
 
 def _archive_into(
@@ -604,19 +744,22 @@ def _archive_into(
     dead: _DeadPVs | None = None,
     deadline_mono: float | None = None,
     previous_batch: str | None = None,
-) -> tuple[h5py.Group, bool]:
+) -> tuple[h5py.Group, _Detected | None]:
     """Write one batch under ``root`` and register it in ``root``'s ``@IDs``.
 
     The first row is ``kept_values``; later rows (``n_samples > 1``) re-read
-    ``plan``, which should hold only the kept PVs, until ``n_samples`` rows
+    ``plan``, which should hold the kept PVs plus the screen status PVs
+    (read without a dataset if missing on the first row), until ``n_samples`` rows
     or ``deadline_mono``, skipping PVs in ``dead.dropped``. If a screen in
-    ``full_plan`` with PVs not yet dropped but without datasets in this
-    batch reads inserted, the batch ends early. Returns the batch and
-    whether that happened.
+    ``full_plan`` with PVs not yet dropped and without datasets in this
+    batch is newly inserted (it was retracted or unreadable when its PVs
+    were last attempted), the batch ends early without writing that sample.
+    Returns the batch and, if it ended that way, the unwritten sample.
 
     With ``rollback_on_failure``, an exception before any row is committed
     deletes the batch and restores ``root``'s attrs, leaving it unchanged.
     """
+    # Remember root's attrs so a failed batch can be rolled back.
     had_version = "Data_Standard_Version" in root.attrs
     prior_ids = _root_ids(root) if "IDs" in root.attrs else None
     batch_id = _new_batch_id(run_source)
@@ -626,7 +769,7 @@ def _archive_into(
     datasets: dict[str, h5py.Dataset] = {}
     rows_written = 0
     clean_exit = False
-    screen_inserted = False
+    detected = None
     try:
         _register_batch(root, batch_id)
         _write_batch_attrs(
@@ -642,17 +785,27 @@ def _archive_into(
         )
         if previous_batch is not None:
             _update_notes(batch, previous_batch=previous_batch)
+        # Datasets are preallocated for n_samples rows and shrunk at the end
+        # if fewer are written.
         obs = batch.create_group("observables")
         ts_dset = _create_timestamp_dataset(obs, n_samples)
         for (pv, loc), v in zip(kept_pv_loc, kept_values):
             datasets[pv] = _create_pv_dataset(obs, pv, loc, n_samples, v)
 
         kept_pvs = [pv for pv, _ in kept_pv_loc]
+        # Screens inserted on the first row had their gated PVs attempted.
+        attempted = (
+            _inserted_screens(full_plan, kept_pvs, kept_values)
+            if full_plan is not None
+            else set()
+        )
         start_mono = time.monotonic()
         _write_sample(datasets, ts_dset, 0, kept_pvs, kept_values, first_ts)
         rows_written = 1
 
         if n_samples > 1:
+            # Rows are scheduled on a fixed grid (start + i * period), so a
+            # slow read doesn't shift every later row.
             period = 1.0 / rate_hz if rate_hz else 0.0
             target = start_mono + period
             for i in range(1, n_samples):
@@ -671,8 +824,11 @@ def _archive_into(
                     break
                 pvs, values, ts = _read(plan, caget_timeout, dead)
                 if full_plan is not None:
+                    # Screens whose PVs were all dropped can't start a batch.
                     live_plan = full_plan if dead is None else full_plan.without(dead.dropped)
-                    inserted = _newly_inserted_screens(live_plan, set(datasets), pvs, values)
+                    inserted = _newly_inserted_screens(
+                        live_plan, attempted, set(datasets), pvs, values
+                    )
                     if inserted:
                         logger.info(
                             "Screens %s inserted; starting a new batch after %s",
@@ -680,7 +836,7 @@ def _archive_into(
                             batch_id,
                         )
                         _update_notes(batch, ended_by="screen_inserted")
-                        screen_inserted = True
+                        detected = _Detected(pvs, values, ts, set(inserted))
                         break
                 _write_sample(datasets, ts_dset, i, pvs, values, ts)
                 rows_written = i + 1
@@ -702,6 +858,8 @@ def _archive_into(
                 )
         clean_exit = True
     finally:
+        # Nothing written: undo the batch entirely. Otherwise keep what was
+        # written (also on Ctrl-C) and shrink datasets to it.
         if rollback_on_failure and not clean_exit and rows_written == 0:
             del root[batch_id]
             _restore_root(root, had_version, prior_ids)
@@ -709,10 +867,11 @@ def _archive_into(
             _truncate_to_written(
                 batch, ts_dset, datasets, rows_written, n_samples, clean_exit
             )
-    return batch, screen_inserted
+    return batch, detected
 
 
 def _update_notes(batch: h5py.Group, **entries) -> None:
+    """Add ``entries`` to the batch's JSON ``@run_information_notes``."""
     payload = json.loads(batch.attrs["run_information_notes"])
     payload.update(entries)
     batch.attrs["run_information_notes"] = json.dumps(payload, default=_json_default)

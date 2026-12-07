@@ -114,7 +114,13 @@ are only archived while inserted:
   starts a new batch in the same file, whose notes record
   `previous_batch`. For `continuous` the old batch is marked
   `ended_by: "screen_inserted"` and sampling carries on within the same
-  `n_samples` / `duration_s` budget.
+  `n_samples` / `duration_s` budget. The sample that saw the insertion
+  becomes the new batch's first row, keeping its timestamp, with the
+  inserted screen's PVs read right after it (other PVs are not re-read).
+- In `continuous`, a screen that was already inserted when its batch
+  started, but whose PVs all failed, is listed in `missing_pvs` and does
+  not start a new batch on later samples. Its PVs are attempted again
+  (one new batch) only if it is retracted and re-inserted.
 - A profile monitor without a `target_control` accessor is archived
   ungated (a warning is logged).
 

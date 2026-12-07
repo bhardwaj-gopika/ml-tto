@@ -173,7 +173,14 @@ class Snapshotter:
         return batch
 
     def _take_row(self, notes: str, metadata: dict | None) -> h5py.Group:
-        """Append a row to the current batch, or start one if the PV set grew."""
+        """Append a row to the current batch, or start one if the PV set grew.
+
+        Every call reads the full plan (minus dropped PVs). If a PV with no
+        dataset in the current batch now has a value (it reconnected, or its
+        screen was inserted), the row starts a new batch instead, since a
+        batch's datasets are fixed by its first row.
+        """
+        # Resolve the PV plan once, on the first snapshot.
         if self._plan is None:
             _check_root(self._file)
             plan = _resolve_plan(
@@ -194,6 +201,7 @@ class Snapshotter:
 
         previous = self._batch
         if previous is not None:
+            # Same PV set as the current batch: just add a row.
             connected = {pv for pv, v in zip(pvs, values) if v is not None}
             new_pvs = sorted(connected - _batch_pvs(previous))
             if not new_pvs:
