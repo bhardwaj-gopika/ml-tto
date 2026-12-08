@@ -287,6 +287,21 @@ def _new_batch_id(source: str) -> str:
     return hashlib.md5(f"{source}|{_isotime()}|{uuid.uuid4()}".encode()).hexdigest()
 
 
+def _check_batch_id(root: h5py.Group | None, batch_id: str | None) -> None:
+    """Fail early if a user-given ``batch_id`` can't name a new batch in ``root``
+    (``None``: a new, empty file).
+
+    The spec only requires IDs to be non-empty and unique within the file;
+    the ID is also the batch's group name, so it can't contain ``/``.
+    """
+    if batch_id is None:
+        return
+    if not isinstance(batch_id, str) or not batch_id or "/" in batch_id:
+        raise ValueError(f"batch_id must be a non-empty string without '/', got {batch_id!r}")
+    if root is not None and (batch_id in root or batch_id in _root_ids(root)):
+        raise ValueError(f"Batch {batch_id!r} already exists in {root.file.filename}")
+
+
 def _json_default(o):
     if isinstance(o, (np.generic, np.ndarray)):
         return o.tolist()
@@ -578,6 +593,7 @@ def _run(
     beampath: str | None,
     exclude_device_types: Iterable[str],
     gate_screens: bool,
+    batch_id: str | None = None,
 ) -> Union[Path, h5py.Group]:
     """Shared engine of :func:`snapshot` and :func:`continuous`.
 
@@ -585,10 +601,12 @@ def _run(
     (or until ``duration_s``) as one or more batches: into a new file at
     ``path`` (returns the path) or appended to ``container`` (returns the
     first new batch). A screen inserted mid-run splits the rows across
-    batches; the batches together hold ``n_samples`` rows.
+    batches; the batches together hold ``n_samples`` rows. ``batch_id``
+    names the first batch; later ones get generated IDs.
     """
     if container is not None:
         _check_root(container)
+    _check_batch_id(container, batch_id)
     plan = _resolve_plan(
         areas,
         extra_pvs,
@@ -657,6 +675,7 @@ def _run(
                 duration_s=duration_s,
                 deadline_mono=deadline_mono,
                 previous_batch=previous_batch,
+                batch_id=batch_id if first is None else None,
                 run_source=run_source,
                 notes=notes,
                 metadata=metadata,
@@ -744,8 +763,12 @@ def _archive_into(
     dead: _DeadPVs | None = None,
     deadline_mono: float | None = None,
     previous_batch: str | None = None,
+    batch_id: str | None = None,
 ) -> tuple[h5py.Group, _Detected | None]:
     """Write one batch under ``root`` and register it in ``root``'s ``@IDs``.
+
+    The batch is named ``batch_id`` (checked by :func:`_check_batch_id`), or
+    a generated md5 ID if not given.
 
     The first row is ``kept_values``; later rows (``n_samples > 1``) re-read
     ``plan``, which should hold the kept PVs plus the screen status PVs
@@ -762,7 +785,8 @@ def _archive_into(
     # Remember root's attrs so a failed batch can be rolled back.
     had_version = "Data_Standard_Version" in root.attrs
     prior_ids = _root_ids(root) if "IDs" in root.attrs else None
-    batch_id = _new_batch_id(run_source)
+    _check_batch_id(root, batch_id)
+    batch_id = batch_id or _new_batch_id(run_source)
     batch = root.create_group(batch_id)
 
     ts_dset: h5py.Dataset | None = None
@@ -943,8 +967,10 @@ def _new_snapshot_batch(
     run_source: str,
     caget_timeout: float,
     previous_batch: str | None = None,
+    batch_id: str | None = None,
 ) -> h5py.Group:
-    """Write ``values``, read at ``ts``, as a new one-row batch under ``root``."""
+    """Write ``values``, read at ``ts``, as a new one-row batch under ``root``
+    (named ``batch_id`` if given)."""
     batch, _ = _archive_into(
         root,
         **_split_first_read(pv_loc, values),
@@ -959,6 +985,7 @@ def _new_snapshot_batch(
         caget_timeout=caget_timeout,
         rollback_on_failure=True,
         previous_batch=previous_batch,
+        batch_id=batch_id,
     )
     return batch
 
@@ -1001,6 +1028,7 @@ def snapshot(
     beampath: str | None = None,
     exclude_device_types: Iterable[str] = (),
     gate_screens: bool = True,
+    batch_id: str | None = None,
 ) -> Union[Path, h5py.Group]:
     """Read every PV once and write a single-sample Cropp-spec batch.
 
@@ -1022,6 +1050,10 @@ def snapshot(
     PV is always read, and its other PVs (image, ...) only while
     ``target_control`` reads 1 (inserted). Devices whose slac-db type is in
     ``exclude_device_types`` (e.g. ``["PROF"]``) are not archived.
+
+    ``batch_id`` (e.g. ``"background"``) names the batch: it becomes the
+    batch's group name and ``@ID`` instead of a generated md5 ID. It must be
+    non-empty, without ``/``, and not already used in the file.
     """
     if (path is None) == (group is None):
         raise ValueError("Provide exactly one of path or group.")
@@ -1042,6 +1074,7 @@ def snapshot(
         beampath=beampath,
         exclude_device_types=exclude_device_types,
         gate_screens=gate_screens,
+        batch_id=batch_id,
     )
 
 
@@ -1062,6 +1095,7 @@ def continuous(
     beampath: str | None = None,
     exclude_device_types: Iterable[str] = (),
     gate_screens: bool = True,
+    batch_id: str | None = None,
 ) -> Path:
     """Sample at ``rate_hz`` and accumulate into one Cropp-spec HDF5 file.
 
@@ -1077,6 +1111,9 @@ def continuous(
     "screen_inserted"``) and sampling continues in a new batch of the same
     file (``previous_batch`` set), within the same ``n_samples`` /
     ``duration_s`` budget.
+
+    ``batch_id`` names the first batch as in :func:`snapshot`; batches
+    started by a screen insertion get generated IDs.
     """
     if (n_samples is None) == (duration_s is None):
         raise ValueError("Provide exactly one of n_samples or duration_s.")
@@ -1110,4 +1147,5 @@ def continuous(
         beampath=beampath,
         exclude_device_types=exclude_device_types,
         gate_screens=gate_screens,
+        batch_id=batch_id,
     )

@@ -20,7 +20,9 @@ from ml_tto.archiving.archiver import (
     _append_row,
     _append_row_notes,
     _batch_pvs,
+    _check_batch_id,
     _check_root,
+    _decode,
     _DeadPVs,
     _new_snapshot_batch,
     _PVPlan,
@@ -125,7 +127,10 @@ class Snapshotter:
             else list(exclude_device_types)
         )
         self.gate_screens = gate_screens
+        # Current batch for snapshots without a batch_id (named batches are
+        # looked up by name instead).
         self._batch: h5py.Group | None = None
+        self._last_batch_id: str | None = None
         self._plan: _PVPlan | None = None
         self._dead = _DeadPVs()
         self._locations: dict[str, str] = {}
@@ -147,12 +152,31 @@ class Snapshotter:
     def size_bytes(self) -> int:
         return os.path.getsize(self.path)
 
-    def take_snapshot(self, notes: str = "", metadata: dict | None = None) -> h5py.Group:
-        """Read all configured PVs once and append them as a new batch (or row)."""
+    @property
+    def last_batch_id(self) -> str | None:
+        """ID (group name) of the batch the last snapshot was written to."""
+        return self._last_batch_id
+
+    def take_snapshot(
+        self, notes: str = "", metadata: dict | None = None, batch_id: str | None = None
+    ) -> h5py.Group:
+        """Read all configured PVs once and append them as a new batch (or row).
+
+        Returns the batch written to; its ID is ``batch.attrs["ID"]`` (also
+        :attr:`last_batch_id`) and the row is ``batch.attrs["batch_dims"][0] - 1``.
+
+        ``batch_id`` (e.g. ``"background"``) names the batch explicitly. In
+        single-batch mode the snapshot is appended to the batch of that name,
+        which is created if it doesn't exist yet, so repeated calls with the
+        same ``batch_id`` collect rows in one named batch. Snapshots without
+        a ``batch_id`` never go into a named batch. With
+        ``single_batch=False`` every call makes a new batch, so each
+        ``batch_id`` can be used once.
+        """
         if self.closed:
             raise RuntimeError(f"Snapshotter for {self.path} is closed.")
         if self.single_batch:
-            batch = self._take_row(notes, metadata)
+            batch = self._take_row(notes, metadata, batch_id)
         else:
             batch = snapshot(
                 self.areas,
@@ -167,19 +191,25 @@ class Snapshotter:
                 beampath=self.beampath,
                 exclude_device_types=self.exclude_device_types,
                 gate_screens=self.gate_screens,
+                batch_id=batch_id,
             )
+        self._last_batch_id = _decode(batch.attrs["ID"])
         self._file.flush()
         self._check_size()
         return batch
 
-    def _take_row(self, notes: str, metadata: dict | None) -> h5py.Group:
+    def _take_row(
+        self, notes: str, metadata: dict | None, batch_id: str | None = None
+    ) -> h5py.Group:
         """Append a row to the current batch, or start one if the PV set grew.
 
         Every call reads the full plan (minus dropped PVs). If a PV with no
         dataset in the current batch now has a value (it reconnected, or its
         screen was inserted), the row starts a new batch instead, since a
-        batch's datasets are fixed by its first row.
+        batch's datasets are fixed by its first row. With ``batch_id`` the
+        row goes to that named batch instead (see :meth:`take_snapshot`).
         """
+        _check_batch_id(None, batch_id)  # format only, before reading PVs
         # Resolve the PV plan once, on the first snapshot.
         if self._plan is None:
             _check_root(self._file)
@@ -198,6 +228,9 @@ class Snapshotter:
             self._locations = dict(plan.pv_loc())
 
         pvs, values, ts = _read(self._plan, self.caget_timeout, self._dead)
+
+        if batch_id is not None:
+            return self._take_named_row(batch_id, pvs, values, ts, notes, metadata)
 
         previous = self._batch
         if previous is not None:
@@ -224,6 +257,45 @@ class Snapshotter:
         )
         _append_row_notes(batch, notes, metadata)
         self._batch = batch
+        return batch
+
+    def _take_named_row(
+        self,
+        batch_id: str,
+        pvs: list[str],
+        values: list,
+        ts: str,
+        notes: str,
+        metadata: dict | None,
+    ) -> h5py.Group:
+        """Append an already-read row to the batch named ``batch_id``,
+        creating it if needed.
+
+        A named batch is never split: PVs that connect later without a
+        dataset in it are not archived in it (with a warning).
+        """
+        if batch_id not in self._file:
+            batch = _new_snapshot_batch(
+                self._file,
+                [(pv, self._locations[pv]) for pv in pvs],
+                values,
+                ts,
+                run_source=self.run_source,
+                caget_timeout=self.caget_timeout,
+                batch_id=batch_id,
+            )
+            _append_row_notes(batch, notes, metadata)
+            return batch
+        batch = self._file[batch_id]
+        connected = {pv for pv, v in zip(pvs, values) if v is not None}
+        new_pvs = sorted(connected - _batch_pvs(batch))
+        if new_pvs:
+            logger.warning(
+                "PVs %s have no dataset in named batch %s; not archived in it",
+                new_pvs,
+                batch_id,
+            )
+        _append_row(batch, pvs, values, ts, notes=notes, metadata=metadata)
         return batch
 
     def _check_size(self) -> None:

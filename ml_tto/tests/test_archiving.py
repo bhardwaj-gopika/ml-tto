@@ -1105,3 +1105,100 @@ def test_continuous_keeps_sample_that_detected_insertion(archiver, tmp_path):
         # the carried row keeps the timestamp of the read that detected insertion
         assert second["Timestamp"][0] > first["Timestamp"][0]
         assert "missing_pvs" not in json.loads(f[id2].attrs["run_information_notes"])
+
+
+def test_snapshot_named_batch(archiver, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+    out = tmp_path / "bg.h5"
+    archiver.snapshot(["GUNB"], path=out, batch_id="background")
+    with h5py.File(out, "a") as f:
+        assert _ids(f) == ["background"]
+        assert f["background"].attrs["ID"] == "background"
+        archiver.snapshot(["GUNB"], group=f, batch_id="after")
+        assert _ids(f) == ["background", "after"]
+
+
+@pytest.mark.parametrize("bad", ["", "a/b", 3])
+def test_snapshot_rejects_bad_batch_id(archiver, tmp_path, bad):
+    calls = []
+    _install_fake_epics(lambda pvs, timeout=None: calls.append(pvs) or [1.0] * len(pvs))
+    with pytest.raises(ValueError, match="batch_id"):
+        archiver.snapshot(["GUNB"], path=tmp_path / "x.h5", batch_id=bad)
+    assert not calls  # rejected before reading any PV
+
+
+def test_snapshot_duplicate_batch_id_leaves_file_unchanged(archiver, tmp_path):
+    calls = []
+    _install_fake_epics(lambda pvs, timeout=None: calls.append(pvs) or [1.0] * len(pvs))
+    out = tmp_path / "bg.h5"
+    archiver.snapshot(["GUNB"], path=out, batch_id="background")
+    n_calls, before = len(calls), out.read_bytes()
+    with h5py.File(out, "a") as f:
+        with pytest.raises(ValueError, match="already exists"):
+            archiver.snapshot(["GUNB"], group=f, batch_id="background")
+    assert len(calls) == n_calls
+    assert out.read_bytes() == before
+
+
+def test_continuous_names_first_batch(archiver, tmp_path):
+    _screen_epics([0, 1, 1, 1])
+    out = tmp_path / "stream.h5"
+    archiver.continuous(["DL1"], path=out, rate_hz=1000.0, n_samples=3, batch_id="bg")
+    with h5py.File(out, "r") as f:
+        first, second = _ids(f)
+        assert first == "bg"
+        assert len(second) == 32  # generated md5 ID
+        assert json.loads(f[second].attrs["run_information_notes"])["previous_batch"] == "bg"
+
+
+def test_snapshotter_named_batches(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"]) as s:
+        for i in range(3):
+            assert s.take_snapshot(notes=f"bg {i}", batch_id="background").name == "/background"
+        assert s.last_batch_id == "background"
+        scan = s.take_snapshot(notes="scan 0")  # not appended to the named batch
+        scan_id = s.last_batch_id
+        assert scan_id != "background"
+        s.take_snapshot(notes="bg after", batch_id="background")  # back to the named batch
+        assert s.take_snapshot(notes="scan 1").name == scan.name
+
+    with h5py.File(out, "r") as f:
+        assert _ids(f) == ["background", scan_id]
+        bg = f["background"]
+        assert list(bg.attrs["batch_dims"]) == [4]
+        notes = json.loads(bg.attrs["run_information_notes"])
+        assert [r["notes"] for r in notes["snapshots"]] == ["bg 0", "bg 1", "bg 2", "bg after"]
+        assert list(f[scan_id].attrs["batch_dims"]) == [2]
+
+
+def test_snapshotter_named_batch_is_not_split(snapshotter_mod, archiver, tmp_path, caplog):
+    calls = []
+
+    def fake_caget(pvs, timeout=None):
+        calls.append(pvs)
+        # X:Y:1:Z is down for the first snapshot (all attempts), then connects.
+        down = len(calls) <= archiver.CAGET_ATTEMPTS
+        return [None if pv == "X:Y:1:Z" and down else 1.0 for pv in pvs]
+
+    _install_fake_epics(fake_caget)
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["GUNB"], extra_pvs=["X:Y:1:Z"]) as s:
+        with caplog.at_level("WARNING", logger="ml_tto.archiving.snapshotter"):
+            s.take_snapshot(batch_id="background")
+            s.take_snapshot(batch_id="background")
+    assert any("named batch background" in r.getMessage() for r in caplog.records)
+    with h5py.File(out, "r") as f:
+        assert _ids(f) == ["background"]
+        assert list(f["background"].attrs["batch_dims"]) == [2]
+        assert "X:Y:1:Z" not in f["background"]["observables"]
+
+
+def test_snapshotter_multi_batch_named(snapshotter_mod, tmp_path):
+    _install_fake_epics(lambda pvs, timeout=None: [1.0] * len(pvs))
+    with snapshotter_mod.Snapshotter(tmp_path / "a.h5", areas=["GUNB"], single_batch=False) as s:
+        s.take_snapshot(batch_id="background")
+        assert s.last_batch_id == "background"
+        with pytest.raises(ValueError, match="already exists"):
+            s.take_snapshot(batch_id="background")
