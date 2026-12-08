@@ -241,7 +241,34 @@ def build_pv_list(
     beampath: str | None = None,
     exclude_device_types: Iterable[str] = (),
 ) -> list[tuple[str, str]]:
-    """Every ``(pv, location)`` that may be archived, screen-gated ones included."""
+    """List every PV that may be archived for the given areas and extras.
+
+    Screen-gated PVs (read only while their screen is inserted) are
+    included. Each PV appears once, tagged with the first area that
+    introduced it.
+
+    Parameters
+    ----------
+    areas : str or iterable of str
+        slac-db areas whose devices' PVs are listed (e.g. ``"GUN"``).
+    extra_pvs : iterable of str, optional
+        PVs listed after the areas' PVs, with ``location=""``.
+    include_inactive : bool, default False
+        Also list devices that slac-db marks inactive.
+    model_pvs_only : bool, default False
+        List only the DES PVs ``slac_model`` needs to build a LIVE model.
+    beampath : str, optional
+        ``"CU_HXR"`` or ``"CU_SXR"``; used with ``model_pvs_only`` to
+        resolve klystron beamcodes.
+    exclude_device_types : str or iterable of str, optional
+        slac-db device types to leave out (e.g. ``["PROF"]``).
+
+    Returns
+    -------
+    list of (str, str)
+        ``(pv, location)`` pairs, where ``location`` is the slac-db area
+        (``""`` for extras).
+    """
     return _resolve_plan(
         areas,
         extra_pvs,
