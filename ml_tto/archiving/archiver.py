@@ -1032,28 +1032,64 @@ def snapshot(
 ) -> Union[Path, h5py.Group]:
     """Read every PV once and write a single-sample Cropp-spec batch.
 
-    Give exactly one of:
+    Parameters
+    ----------
+    areas : str or iterable of str
+        slac-db areas whose devices' PVs are archived (e.g. ``"GUN"``).
+    extra_pvs : iterable of str, optional
+        PVs archived in addition to the areas' PVs, with ``location=""``.
+    path : str or Path, optional
+        New file to create (overwritten if it exists). Give exactly one of
+        ``path`` and ``group``.
+    group : h5py.Group, optional
+        Open, writable ``h5py.File`` or ``h5py.Group`` to append a new batch
+        to. It is treated as the spec root: its ``@IDs`` is extended and
+        ``@Data_Standard_Version`` is set if absent. If the snapshot fails,
+        ``group`` is left unchanged.
+    run_source : str, default "LCLS"
+        Written to the batch's ``@run_information_source``.
+    notes : str, default ""
+        Free-text notes, stored in ``run_information_notes["notes"]``.
+    metadata : dict, optional
+        JSON-serializable extras (numpy values are converted), stored in
+        ``run_information_notes["metadata"]``.
+    caget_timeout : float, default 1.0
+        Seconds to connect and read per ``caget_many`` call. A read with
+        failed PVs is retried up to ``CAGET_ATTEMPTS`` times; PVs still
+        failing are listed in ``missing_pvs``.
+    include_inactive : bool, default False
+        Also archive devices that slac-db marks inactive.
+    model_pvs_only : bool, default False
+        Read only the DES PVs ``slac_model`` needs to build a LIVE model
+        from each area (``extra_pvs`` are still added).
+    beampath : str, optional
+        ``"CU_HXR"`` or ``"CU_SXR"``; used with ``model_pvs_only`` to
+        resolve klystron beamcodes. Without it, cavity devices are skipped.
+    exclude_device_types : str or iterable of str, optional
+        slac-db device types not to archive (e.g. ``["PROF"]``).
+    gate_screens : bool, default True
+        Always read a profile monitor's ``target_control`` PV, and its other
+        PVs (image, ...) only while ``target_control`` reads 1 (inserted).
+    batch_id : str, optional
+        Name of the batch (e.g. ``"background"``): its group name and
+        ``@ID``, instead of a generated md5 ID. Must be non-empty, without
+        ``/``, and not already used in the file.
 
-    - ``path``: create (overwrite) a new file; returns the ``Path``.
-    - ``group``: an open, writable ``h5py.File`` or ``h5py.Group`` to append
-      a new batch to; returns the new batch group. ``group`` is treated as
-      the spec root: its ``@IDs`` is extended and ``@Data_Standard_Version``
-      is set if absent (a different existing version raises). If the
-      snapshot fails, ``group`` is left unchanged.
+    Returns
+    -------
+    Path or h5py.Group
+        The file's ``Path`` when ``path`` is given, otherwise the new batch
+        group.
 
-    With ``model_pvs_only``, only the DES PVs ``slac_model`` needs to build a
-    LIVE model are read from each area (``extra_pvs`` are still added).
-    ``beampath`` (``"CU_HXR"``/``"CU_SXR"``) resolves klystron beamcodes;
-    without it, cavity devices are skipped.
-
-    With ``gate_screens`` (default), a profile monitor's ``target_control``
-    PV is always read, and its other PVs (image, ...) only while
-    ``target_control`` reads 1 (inserted). Devices whose slac-db type is in
-    ``exclude_device_types`` (e.g. ``["PROF"]``) are not archived.
-
-    ``batch_id`` (e.g. ``"background"``) names the batch: it becomes the
-    batch's group name and ``@ID`` instead of a generated md5 ID. It must be
-    non-empty, without ``/``, and not already used in the file.
+    Raises
+    ------
+    ValueError
+        If not exactly one of ``path`` / ``group`` is given, ``batch_id`` is
+        invalid or taken, ``group`` is read-only or has a different
+        ``@Data_Standard_Version``, or no PVs resolve. Raised before any PV
+        is read.
+    RuntimeError
+        If every PV fails to read.
     """
     if (path is None) == (group is None):
         raise ValueError("Provide exactly one of path or group.")
@@ -1099,21 +1135,69 @@ def continuous(
 ) -> Path:
     """Sample at ``rate_hz`` and accumulate into one Cropp-spec HDF5 file.
 
-    ``rate_hz`` is a target. Cycle time scales at ~0.15 ms/PV; safe
-    sustained rate ~= ``1 / (0.0003 * N_PVs)`` Hz. Achieved rate is
-    recorded in ``run_information_notes.achieved_rate_hz``.
+    Parameters
+    ----------
+    areas : str or iterable of str
+        slac-db areas whose devices' PVs are archived (e.g. ``"GUN"``).
+    extra_pvs : iterable of str, optional
+        PVs archived in addition to the areas' PVs, with ``location=""``.
+    path : str or Path
+        New file to create (overwritten if it exists).
+    rate_hz : float, default 1.0
+        Target sampling rate. Cycle time scales at ~0.15 ms/PV, so the safe
+        sustained rate is ~``1 / (0.0003 * N_PVs)`` Hz. The achieved rate is
+        recorded in ``run_information_notes["achieved_rate_hz"]``.
+    n_samples : int, optional
+        Number of rows to take. Give exactly one of ``n_samples`` and
+        ``duration_s``.
+    duration_s : float, optional
+        Sample for this many seconds.
+    run_source : str, default "LCLS"
+        Written to each batch's ``@run_information_source``.
+    notes : str, default ""
+        Free-text notes, stored in ``run_information_notes["notes"]``.
+    metadata : dict, optional
+        JSON-serializable extras (numpy values are converted), stored in
+        ``run_information_notes["metadata"]``.
+    caget_timeout : float, default 1.0
+        Seconds to connect and read per ``caget_many`` call. A read with
+        failed PVs is retried up to ``CAGET_ATTEMPTS`` times. PVs still
+        failing on a batch's first row are listed in ``missing_pvs``; later
+        failures are written as NaN. A PV failing ``DROP_AFTER_FAILURES``
+        reads in a row is no longer read.
+    include_inactive : bool, default False
+        Also archive devices that slac-db marks inactive.
+    model_pvs_only : bool, default False
+        As in :func:`snapshot`.
+    beampath : str, optional
+        As in :func:`snapshot`.
+    exclude_device_types : str or iterable of str, optional
+        slac-db device types not to archive (e.g. ``["PROF"]``).
+    gate_screens : bool, default True
+        As in :func:`snapshot`. Rows taken while a screen is retracted are
+        NaN for its PVs. A screen inserted mid-run without datasets in the
+        current batch ends that batch (``ended_by: "screen_inserted"``), and
+        sampling continues in a new batch of the same file
+        (``previous_batch`` set), within the same ``n_samples`` /
+        ``duration_s`` budget.
+    batch_id : str, optional
+        Name of the first batch, as in :func:`snapshot`. Batches started by
+        a screen insertion get generated IDs.
 
-    Exactly one of ``n_samples`` or ``duration_s`` must be provided.
-    ``model_pvs_only`` / ``beampath`` / ``exclude_device_types`` /
-    ``gate_screens`` behave as in :func:`snapshot`. Rows taken while a screen
-    is retracted are NaN for its PVs. A screen inserted mid-run without
-    datasets in the current batch ends that batch (``ended_by:
-    "screen_inserted"``) and sampling continues in a new batch of the same
-    file (``previous_batch`` set), within the same ``n_samples`` /
-    ``duration_s`` budget.
+    Returns
+    -------
+    Path
+        The written file.
 
-    ``batch_id`` names the first batch as in :func:`snapshot`; batches
-    started by a screen insertion get generated IDs.
+    Raises
+    ------
+    ValueError
+        If not exactly one of ``n_samples`` / ``duration_s`` is given,
+        ``rate_hz``, ``n_samples`` or ``duration_s`` is not positive,
+        ``batch_id`` is invalid, or no PVs resolve. Raised before any PV is
+        read.
+    RuntimeError
+        If every PV fails to read on a batch's first row.
     """
     if (n_samples is None) == (duration_s is None):
         raise ValueError("Provide exactly one of n_samples or duration_s.")
