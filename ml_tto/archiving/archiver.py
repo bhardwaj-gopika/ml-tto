@@ -23,8 +23,9 @@ How it works:
    that screen is inserted (``gated``).
 2. :func:`_read` performs one acquisition of a plan (status PVs first, then
    the gated PVs of inserted screens), retrying the whole acquisition while
-   any PV fails and timestamping it. :class:`_DeadPVs` stops reading PVs
-   that keep failing.
+   any PV fails and timestamping it. Screen images are reshaped from flat
+   waveforms to 2D (:func:`_reshape_images`). :class:`_DeadPVs` stops
+   reading PVs that keep failing.
 3. :func:`_run` does the first read, then :func:`_archive_into` writes it
    as row 0 of a batch (one HDF5 group) and samples further rows. PVs
    missing on row 0 get no dataset in that batch.
@@ -80,6 +81,13 @@ def _as_area_list(areas: Union[str, Iterable[str]]) -> list[str]:
 PROFILE_MONITOR_TYPE = "PROF"
 SCREEN_STATUS_ACCESSOR = "target_control"
 SCREEN_INSERTED = 1
+# Screen accessors holding the flat image waveform and its size. For
+# areaDetector cameras slac-db maps ``n_row`` to ``Image:ArraySize0_RBV``,
+# which is the image width (columns), and ``n_col`` to ``ArraySize1_RBV``
+# (rows).
+SCREEN_IMAGE_ACCESSOR = "image"
+SCREEN_ROWS_ACCESSOR = "n_row"
+SCREEN_COLS_ACCESSOR = "n_col"
 
 
 @dataclass
@@ -88,11 +96,13 @@ class _PVPlan:
     its screen status PV reads :data:`SCREEN_INSERTED`.
 
     ``gated`` is a list of ``(status_pv, [(pv, location), ...])``; the status
-    PV itself is in ``always``.
+    PV itself is in ``always``. ``images`` maps a screen's flat image PV to
+    the ``(rows_pv, cols_pv)`` it is reshaped with after each read.
     """
 
     always: list[tuple[str, str]]
     gated: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
+    images: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def pv_loc(self) -> list[tuple[str, str]]:
         """Every ``(pv, location)`` in the plan, gated ones included."""
@@ -106,7 +116,9 @@ class _PVPlan:
         """
         gated = [(s, [p for p in m if p[0] in keep]) for s, m in self.gated]
         return _PVPlan(
-            [p for p in self.always if p[0] in keep], [(s, m) for s, m in gated if m]
+            [p for p in self.always if p[0] in keep],
+            [(s, m) for s, m in gated if m],
+            self.images,
         )
 
     def without(self, drop: set[str]) -> _PVPlan:
@@ -147,6 +159,53 @@ class _DeadPVs:
             )
 
 
+def _image_shape_pvs(accessors: dict[str, str]) -> tuple[str, str] | None:
+    """``(rows_pv, cols_pv)`` giving a screen's image shape, or ``None`` if
+    it has no image or size accessors."""
+    rows = accessors.get(SCREEN_ROWS_ACCESSOR)
+    cols = accessors.get(SCREEN_COLS_ACCESSOR)
+    if SCREEN_IMAGE_ACCESSOR not in accessors or rows is None or cols is None:
+        return None
+    # areaDetector: ArraySize0 (slac-db's n_row) is the width, see above.
+    if rows.endswith("ArraySize0_RBV"):
+        rows, cols = cols, rows
+    return rows, cols
+
+
+def _reshape_images(plan: _PVPlan, pvs: list[str], values: list) -> list:
+    """Reshape each flat screen image in ``values`` to ``(rows, cols)``, using
+    the size PVs read in the same acquisition.
+
+    An image whose size PVs weren't read or are invalid, or with fewer
+    values than ``rows * cols``, is left flat with a warning; extra values
+    (waveform padding) are dropped.
+    """
+    if not plan.images:
+        return values
+    index = {pv: i for i, pv in enumerate(pvs)}
+    values = list(values)
+    for image_pv, size_pvs in plan.images.items():
+        i = index.get(image_pv)
+        if i is None or values[i] is None:
+            continue
+        flat = np.ravel(values[i])
+        try:
+            shape = tuple(int(values[index[pv]]) for pv in size_pvs)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            shape = None
+        if shape is None or min(shape) <= 0 or flat.size < shape[0] * shape[1]:
+            logger.warning(
+                "Can't reshape %s (%d values) to image size %s from %s; archiving it flat",
+                image_pv,
+                flat.size,
+                shape,
+                size_pvs,
+            )
+            continue
+        values[i] = flat[: shape[0] * shape[1]].reshape(shape)
+    return values
+
+
 def _resolve_plan(
     areas: Union[str, Iterable[str]],
     extra_pvs: Iterable[str],
@@ -163,7 +222,9 @@ def _resolve_plan(
     area PVs are limited to the DES PVs from ``slac_model.live.get_model_pvs``.
     With ``gate_screens``, the accessors of profile monitors (slac-db type
     ``PROF``) other than ``target_control`` are only read while the screen
-    is inserted. Devices whose type is in ``exclude_device_types`` are skipped.
+    is inserted. Profile monitor images are reshaped from their ``n_row`` /
+    ``n_col`` PVs (gated or not). Devices whose type is in
+    ``exclude_device_types`` are skipped.
     """
     import slac_db.device as _sdb
 
@@ -188,6 +249,7 @@ def _resolve_plan(
 
     always: list[tuple[str, str]] = []
     gated: list[tuple[str, list[tuple[str, str]]]] = []
+    images: dict[str, tuple[str, str]] = {}
     for area in _as_area_list(areas):
         excluded = set()
         if exclude:
@@ -197,7 +259,7 @@ def _resolve_plan(
                 )
             )
         screens = set()
-        if gate_screens and not model_pvs_only:
+        if not model_pvs_only:
             screens = set(
                 _sdb.get_devices(
                     area=area,
@@ -212,11 +274,19 @@ def _resolve_plan(
                 always += claim(get_model_pvs([device], beampath=beampath), area)
                 continue
             accessors = _sdb.get_all_accessors(device)
+            if device in screens:
+                shape_pvs = _image_shape_pvs(accessors)
+                if shape_pvs is not None:
+                    images.setdefault(accessors[SCREEN_IMAGE_ACCESSOR], shape_pvs)
             # Only screens with a status PV can be gated; everything else
             # (including screens without one) is read on every sample.
-            status_pv = accessors.get(SCREEN_STATUS_ACCESSOR) if device in screens else None
+            status_pv = (
+                accessors.get(SCREEN_STATUS_ACCESSOR)
+                if gate_screens and device in screens
+                else None
+            )
             if status_pv is None:
-                if device in screens:
+                if gate_screens and device in screens:
                     logger.warning(
                         "Profile monitor %s has no %s accessor; archiving it ungated",
                         device,
@@ -230,7 +300,7 @@ def _resolve_plan(
             if members:
                 gated.append((status_pv, members))
     always += claim(extra_pvs, "")
-    return _PVPlan(always, gated)
+    return _PVPlan(always, gated, images)
 
 
 def build_pv_list(
@@ -558,9 +628,10 @@ def _read(
 
     Returns the PVs actually read (gated PVs of retracted screens and PVs
     in ``dead.dropped`` are left out), their values, and the timestamp taken
-    at the start of the attempt the values come from. PVs still failing
-    after :data:`CAGET_ATTEMPTS` attempts are returned as ``None`` (archived
-    as NaN) with a warning, and counted towards ``dead``.
+    at the start of the attempt the values come from. Screen images in
+    ``plan.images`` come back reshaped to 2D. PVs still failing after
+    :data:`CAGET_ATTEMPTS` attempts are returned as ``None`` (archived as
+    NaN) with a warning, and counted towards ``dead``.
     """
     if dead is not None and dead.dropped:
         plan = plan.without(dead.dropped)
@@ -582,7 +653,7 @@ def _read(
         )
     if dead is not None:
         dead.update(pvs, values)
-    return pvs, values, ts
+    return pvs, _reshape_images(plan, pvs, values), ts
 
 
 def _split_first_read(pv_loc: list[tuple[str, str]], values: list) -> dict:
@@ -664,7 +735,8 @@ def _run(
         # The detecting sample only read the old batch's PVs; read the newly
         # inserted screens' gated PVs now and append them to it.
         enabled = _PVPlan(
-            [p for s, members in live.gated if s in detected.inserted for p in members]
+            [p for s, members in live.gated if s in detected.inserted for p in members],
+            images=live.images,
         )
         new_pvs, new_values, _ = _read(enabled, caget_timeout, dead)
         pvs = detected.pvs + new_pvs
