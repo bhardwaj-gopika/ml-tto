@@ -2,6 +2,7 @@ import json
 import sys
 import time
 import types
+import warnings
 from datetime import datetime
 
 import h5py
@@ -41,10 +42,12 @@ def _install_fake_slac_model(device_to_model_pvs):
     live_mod = types.ModuleType("slac_model.live")
 
     def get_model_pvs(devices, beampath=None):
+        # Like slac_model: unsupported devices are skipped with a warning.
         pvs = []
         for d in devices:
             if d not in device_to_model_pvs:
-                raise ValueError(f"Unsupported device {d!r}")
+                warnings.warn(f"Skipping device {d!r}: unsupported device type", stacklevel=2)
+                continue
             pvs.extend(device_to_model_pvs[d])
         return pvs
 
@@ -230,10 +233,11 @@ def test_build_pv_list_model_pvs_only(archiver):
     ]
 
 
-def test_build_pv_list_model_pvs_only_propagates_errors(archiver):
+def test_build_pv_list_model_pvs_only_skips_unsupported_devices(archiver):
     _install_fake_slac_model({"SOLN:IN20:121": ["SOLN:IN20:121:BDES"]})
-    with pytest.raises(ValueError, match="Unsupported device 'QUAD:IN20:121'"):
-        archiver.build_pv_list(["GUNB"], model_pvs_only=True)
+    with pytest.warns(UserWarning, match="Skipping device 'QUAD:IN20:121'"):
+        pv_loc = archiver.build_pv_list(["GUNB"], model_pvs_only=True)
+    assert pv_loc == [("SOLN:IN20:121:BDES", "GUNB")]
 
 
 def test_snapshot_writes_spec_conformant_h5(archiver, tmp_path):
@@ -1239,7 +1243,8 @@ def _image_epics(inserted_by_call=None, width=4, height=3, n_values=None):
     """Fake caget_many for :func:`image_screens`: images are flat
     ``arange(n_values)`` (default ``width * height``), sizes ``width`` x
     ``height``; ``AD_STATUS`` reads ``inserted_by_call`` per status read
-    (always inserted if ``None``)."""
+    (always inserted if ``None``). Returns the PV lists requested."""
+    calls = []
     status_reads = []
     size = {
         "Image:ArraySize0_RBV": width,
@@ -1249,6 +1254,7 @@ def _image_epics(inserted_by_call=None, width=4, height=3, n_values=None):
     }
 
     def fake_caget(pvs, timeout=None):
+        calls.append(list(pvs))
         out = []
         for pv in pvs:
             suffix = pv.split(":", 3)[-1]
@@ -1264,6 +1270,7 @@ def _image_epics(inserted_by_call=None, width=4, height=3, n_values=None):
         return out
 
     _install_fake_epics(fake_caget)
+    return calls
 
 
 def _expected_image(width=4, height=3):
@@ -1335,3 +1342,23 @@ def test_image_left_flat_when_it_cant_be_reshaped(image_screens, tmp_path, caplo
     assert any(f"Can't reshape {AD_IMAGE}" in r.getMessage() for r in caplog.records)
     with h5py.File(out, "r") as f:
         assert f[_ids(f)[0]]["observables"][AD_IMAGE].shape == (1, 12)
+
+
+def test_snapshotter_model_pvs_only_gates_screens(image_screens, snapshotter_mod, tmp_path):
+    ad_size = [f"{AD_SCREEN}:Image:ArraySize0_RBV", f"{AD_SCREEN}:Image:ArraySize1_RBV"]
+    _install_fake_slac_model({AD_SCREEN: [AD_IMAGE, *ad_size], "QUAD:1": ["QUAD:1:BDES"]})
+    calls = _image_epics([0, 1])
+    out = tmp_path / "archive.h5"
+    with snapshotter_mod.Snapshotter(out, areas=["DL1"], model_pvs_only=True) as s:
+        b1 = s.take_snapshot()  # retracted: screen PVs not read
+        n_retracted = len(calls)
+        b2 = s.take_snapshot()  # inserted: new batch with the image
+        assert b2.name != b1.name
+
+    assert not {AD_IMAGE, *ad_size} & _read_pvs(calls[:n_retracted])
+    with h5py.File(out, "r") as f:
+        id1, id2 = _ids(f)
+        assert set(f[id1]["observables"]) == {"Timestamp", "QUAD:1:BDES", AD_STATUS}
+        obs = f[id2]["observables"]
+        assert set(obs) == {"Timestamp", "QUAD:1:BDES", AD_STATUS, AD_IMAGE, *ad_size}
+        np.testing.assert_array_equal(obs[AD_IMAGE][0], _expected_image())

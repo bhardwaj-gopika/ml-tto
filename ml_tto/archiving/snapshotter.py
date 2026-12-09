@@ -70,7 +70,7 @@ class Snapshotter:
     include_inactive : bool, default False
         Also archive devices that slac-db marks inactive.
     model_pvs_only : bool, default False
-        Archive only the DES PVs ``slac_model`` needs for a LIVE model.
+        Archive only the PVs ``slac_model`` needs for a LIVE model.
     beampath : str, optional
         Beam path for klystron beamcodes; defaults to ``beamline.upper()``.
     single_batch : bool, default True

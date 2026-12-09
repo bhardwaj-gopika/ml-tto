@@ -219,10 +219,11 @@ def _resolve_plan(
 
     First occurrence wins (preserves the area that introduced the PV).
     Extras are appended last with ``location=""``. With ``model_pvs_only``,
-    area PVs are limited to the DES PVs from ``slac_model.live.get_model_pvs``.
-    With ``gate_screens``, the accessors of profile monitors (slac-db type
+    area PVs are limited to the PVs from ``slac_model.live.get_model_pvs``.
+    With ``gate_screens``, the PVs of profile monitors (slac-db type
     ``PROF``) other than ``target_control`` are only read while the screen
-    is inserted. Profile monitor images are reshaped from their ``n_row`` /
+    is inserted (with ``model_pvs_only`` too, adding ``target_control`` to
+    the screen's model PVs). Profile monitor images are reshaped from their ``n_row`` /
     ``n_col`` PVs (gated or not). Devices whose type is in
     ``exclude_device_types`` are skipped.
     """
@@ -258,25 +259,29 @@ def _resolve_plan(
                     area=area, device_type=exclude, include_inactive=include_inactive
                 )
             )
-        screens = set()
-        if not model_pvs_only:
-            screens = set(
-                _sdb.get_devices(
-                    area=area,
-                    device_type=PROFILE_MONITOR_TYPE,
-                    include_inactive=include_inactive,
-                )
+        screens = set(
+            _sdb.get_devices(
+                area=area,
+                device_type=PROFILE_MONITOR_TYPE,
+                include_inactive=include_inactive,
             )
+        )
         for device in _sdb.get_devices(area=area, include_inactive=include_inactive):
             if device in excluded:
                 continue
             if model_pvs_only:
-                always += claim(get_model_pvs([device], beampath=beampath), area)
-                continue
-            accessors = _sdb.get_all_accessors(device)
+                pvs = list(get_model_pvs([device], beampath=beampath))
+                if device not in screens:
+                    always += claim(pvs, area)
+                    continue
+                # Screens still need their accessors for gating and reshaping.
+                accessors = _sdb.get_all_accessors(device)
+            else:
+                accessors = _sdb.get_all_accessors(device)
+                pvs = list(accessors.values())
             if device in screens:
                 shape_pvs = _image_shape_pvs(accessors)
-                if shape_pvs is not None:
+                if shape_pvs is not None and accessors[SCREEN_IMAGE_ACCESSOR] in pvs:
                     images.setdefault(accessors[SCREEN_IMAGE_ACCESSOR], shape_pvs)
             # Only screens with a status PV can be gated; everything else
             # (including screens without one) is read on every sample.
@@ -292,11 +297,12 @@ def _resolve_plan(
                         device,
                         SCREEN_STATUS_ACCESSOR,
                     )
-                always += claim(accessors.values(), area)
+                always += claim(pvs, area)
                 continue
-            # The status PV is always read (it decides whether the rest are).
+            # The status PV is always read (it decides whether the rest are),
+            # also with ``model_pvs_only``.
             always += claim([status_pv], area)
-            members = claim([pv for pv in accessors.values() if pv != status_pv], area)
+            members = claim([pv for pv in pvs if pv != status_pv], area)
             if members:
                 gated.append((status_pv, members))
     always += claim(extra_pvs, "")
@@ -326,7 +332,7 @@ def build_pv_list(
     include_inactive : bool, default False
         Also list devices that slac-db marks inactive.
     model_pvs_only : bool, default False
-        List only the DES PVs ``slac_model`` needs to build a LIVE model.
+        List only the PVs ``slac_model`` needs to build a LIVE model.
     beampath : str, optional
         ``"CU_HXR"`` or ``"CU_SXR"``; used with ``model_pvs_only`` to
         resolve klystron beamcodes.
@@ -1159,11 +1165,11 @@ def snapshot(
     include_inactive : bool, default False
         Also archive devices that slac-db marks inactive.
     model_pvs_only : bool, default False
-        Read only the DES PVs ``slac_model`` needs to build a LIVE model
+        Read only the PVs ``slac_model`` needs to build a LIVE model
         from each area (``extra_pvs`` are still added).
     beampath : str, optional
         ``"CU_HXR"`` or ``"CU_SXR"``; used with ``model_pvs_only`` to
-        resolve klystron beamcodes. Without it, cavity devices are skipped.
+        resolve klystron beamcodes. Without it, cavity devices are skipped (with a warning).
     exclude_device_types : str or iterable of str, optional
         slac-db device types not to archive (e.g. ``["PROF"]``).
     gate_screens : bool, default True

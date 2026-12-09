@@ -182,9 +182,14 @@ and explicitly supplied `extra_pvs` are still included.
 With `model_pvs_only=True` (on `snapshot`, `continuous`, `build_pv_list`,
 `Snapshotter`), each device is instead resolved with
 [`slac_model.live.get_model_pvs`](https://github.com/slaclab/slac-model/blob/main/slac_model/live.py):
-`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities. Errors
-from `get_model_pvs` (unsupported devices, cavities without
-`beampath="CU_HXR"`/`"CU_SXR"`) propagate. Requires `pip install ml_tto[model]`.
+`BDES` for magnets, amplitude/phase/beamcode DES PVs for cavities, `x`/`y`/`tmit`
+for BPMs, and image, size, bit depth, orientation and resolution PVs for
+profile monitors. Devices `get_model_pvs` can't resolve (unsupported device
+types, cavities without `beampath="CU_HXR"`/`"CU_SXR"`) are skipped with a
+`UserWarning` and contribute no PVs. Requires `pip install ml_tto[model]`.
+Screens are gated as above in this mode too: a profile monitor's model PVs
+(image, size, resolution, ...) are only read while it is inserted, and its
+`target_control` PV is archived alongside them.
 
 ## File layout (Cropp SPEC v0.1.2)
 
